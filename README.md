@@ -1,13 +1,21 @@
 # Spring Boot 3 Backend Template
 
-A clean, opinionated Spring Boot 3 backend template that isolates the JSON library
-behind a single facade, centralises file I/O, and routes every external HTTP call
-through Retrofit + Apollo-driven configuration. Ships with a MyBatis helper that
-auto-generates single-table CRUD from entity annotations.
+A clean, opinionated Spring Boot 3 backend template. The project is split into
+**two Maven modules**:
+
+- **`spring-boot-template-common`** — a reusable, business-agnostic toolkit
+  (JSON facade, HTTP clients, MyBatis CRUD helpers, file I/O).
+- **`spring-boot-template-app`** — the application module (startup, controllers,
+  services, domain model) that depends on the toolkit.
+
+> 中文版见 [README.zh-CN.md](./README.zh-CN.md)。
+> V2 版本说明见 [RELEASE-NOTES-V2.md](./RELEASE-NOTES-V2.md)。
 
 ## Highlights
 
-- **Spring Boot 3.2** on Java 17.
+- **Spring Boot 3.2** on Java 17 (build with JDK 21).
+- **Multi-module Maven build** — `common` is a plain library jar, `app` produces an
+  executable fat jar.
 - **MyBatis** for persistence with H2 in-memory DB for tests.
 - **`BaseMapper<T>`** — annotation-driven single-table CRUD; `selectById`,
   `selectAll`, `insert`, `updateById`, `deleteById`, `count` for free. Soft delete
@@ -24,79 +32,132 @@ auto-generates single-table CRUD from entity annotations.
   `TypeReference` boilerplate.
 - **`FileHelper`** — every read / write / create of project files goes through
   one utility class.
-- **JUnit 5 + Mockito + MockWebServer** for unit, slice, and integration tests.
+- **JUnit 5 + Mockito + MockWebServer** — 57 tests across both modules.
 
-## Package Layout
+## Module Layout
 
 ```
-src/main/java/com/example/template/
-├── Application.java                  # @SpringBootApplication entry point
-├── client/                           # External HTTP calls (Retrofit)
-│   ├── RetrofitClient.java           # @interface marker
-│   ├── EnableRetrofitClients.java    # @interface, MyBatis-style scanner trigger
-│   ├── ClientProperties.java         # per-client config (host + timeouts)
-│   ├── ClientHostResolver.java       # legacy (kept for documentation)
-│   ├── OkHttpHelper.java             # ad-hoc OkHttp wrapper
-│   ├── RetrofitClientFactoryBean.java # FactoryBean that backs each @RetrofitClient
-│   ├── RetrofitClientRegistrar.java  # ImportBeanDefinitionRegistrar (the scanner)
-│   ├── JsonHelperConverterFactory.java # Retrofit JSON converter (uses JsonHelper)
-│   └── DemoClient.java               # sample @RetrofitClient interface
-├── common/
-│   └── TypeReference.java            # project-level generic type capture
-├── config/
-│   ├── JsonConfig.java               # binds json.implementation -> JsonHelper
-│   ├── MyBatisConfig.java
-│   ├── ApolloConfig.java             # documentation of app.apollo.* keys
-│   └── SingleEntityMapperConfig.java # @Bean methods for SingleEntityMapper
-├── controller/
-│   ├── UserController.java
-│   └── DemoController.java
-├── dto/
-│   ├── ApiResponse.java
-│   └── UserDto.java
-├── entity/
-│   └── User.java
-├── exception/
-│   ├── NotFoundException.java
-│   └── GlobalExceptionHandler.java
-├── mapper/
-│   └── UserMapper.java               # extends BaseMapper<User> + custom methods
-├── mybatis/                          # ← MyBatis helper classes
-│   ├── Table.java                    # @Table("users")
-│   ├── Column.java                   # @Column override
-│   ├── Id.java                       # @Id
-│   ├── Ignore.java                   # @Ignore (skip field in CRUD)
-│   ├── LogicDelete.java              # @LogicDelete (soft delete)
-│   ├── CreatedAt.java                # @CreatedAt
-│   ├── UpdatedAt.java                # @UpdatedAt
-│   ├── CreatedBy.java                # @CreatedBy
-│   ├── UpdatedBy.java                # @UpdatedBy
-│   ├── AuditorProvider.java          # supplies "now" + "current user"
-│   ├── EntityField.java              # cached reflection metadata per field
-│   ├── EntityMeta.java               # cached reflection metadata per entity
-│   ├── SqlProvider.java              # static SQL builders
-│   ├── MapperBridge.java             # @XxxProvider-annotated abstract methods
-│   ├── BaseMapper.java               # interface-style CRUD (T bound via generic)
-│   └── SingleEntityMapper.java       # programmatic CRUD (no @Mapper interface)
-├── service/
-│   ├── UserService.java
-│   └── impl/UserServiceImpl.java
-└── util/
-    ├── JsonHelper.java               # SLF4J-style JSON facade
-    ├── FileHelper.java               # all file I/O
-    └── json/
-        ├── JsonAdapter.java          # internal SPI
-        ├── JacksonJsonAdapter.java
-        ├── Fastjson2JsonAdapter.java
-        └── JsonException.java
+spring-boot-template/                       # parent POM (packaging: pom)
+├── pom.xml
+├── README.md
+├── README.zh-CN.md
+├── RELEASE-NOTES-V2.md
+│
+├── spring-boot-template-common/            # ← public utility toolkit (plain jar)
+│   └── src/main/java/com/example/template/common/
+│       ├── json/                          # JSON facade
+│       │   ├── JsonHelper.java
+│       │   ├── TypeReference.java
+│       │   └── adapter/
+│       │       ├── JsonAdapter.java       # internal SPI
+│       │       ├── JacksonJsonAdapter.java
+│       │       ├── Fastjson2JsonAdapter.java
+│       │       └── JsonException.java
+│       ├── http/                          # external HTTP clients (Retrofit)
+│       │   ├── RetrofitClient.java        # @interface marker
+│       │   ├── EnableRetrofitClients.java # @interface, scanner trigger
+│       │   ├── RetrofitClientRegistrar.java
+│       │   ├── RetrofitClientFactoryBean.java
+│       │   ├── ClientProperties.java      # host + timeouts in one place
+│       │   ├── OkHttpHelper.java          # ad-hoc OkHttp wrapper
+│       │   ├── JsonHelperConverterFactory.java
+│       │   └── DemoClient.java            # sample client interface
+│       ├── mybatis/                       # MyBatis CRUD enhancement
+│       │   ├── Table.java                 # @Table("users")
+│       │   ├── Column.java                # @Column override
+│       │   ├── Id.java                    # @Id
+│       │   ├── Ignore.java                # @Ignore (skip field)
+│       │   ├── LogicDelete.java           # @LogicDelete (soft delete)
+│       │   ├── CreatedAt.java             # @CreatedAt
+│       │   ├── UpdatedAt.java             # @UpdatedAt
+│       │   ├── CreatedBy.java             # @CreatedBy
+│       │   ├── UpdatedBy.java             # @UpdatedBy
+│       │   ├── AuditorProvider.java       # "now" + "current user" source
+│       │   ├── EntityField.java           # cached field metadata
+│       │   ├── EntityMeta.java            # cached entity metadata
+│       │   ├── SqlProvider.java           # SQL builders
+│       │   ├── MapperBridge.java          # @XxxProvider abstract methods
+│       │   ├── BaseMapper.java            # interface-style CRUD
+│       │   └── SingleEntityMapper.java    # programmatic CRUD
+│       └── file/                          # file I/O
+│           ├── FileHelper.java
+│           └── FileHelperException.java
+│
+└── spring-boot-template-app/               # ← application module (fat jar)
+    └── src/main/java/com/example/template/app/
+        ├── Application.java               # @SpringBootApplication entry point
+        ├── config/
+        │   ├── JsonConfig.java            # binds json.implementation -> JsonHelper
+        │   ├── MyBatisConfig.java
+        │   ├── ApolloConfig.java          # app.apollo.* documentation
+        │   └── SingleEntityMapperConfig.java
+        ├── controller/
+        │   ├── UserController.java
+        │   └── DemoController.java
+        ├── service/
+        │   ├── UserService.java
+        │   └── impl/UserServiceImpl.java
+        ├── dto/
+        │   ├── ApiResponse.java
+        │   └── UserDto.java
+        ├── entity/
+        │   └── User.java
+        ├── exception/
+        │   ├── NotFoundException.java
+        │   └── GlobalExceptionHandler.java
+        └── mapper/
+            └── UserMapper.java            # extends BaseMapper<User>
 ```
+
+## Building
+
+The bundled `build.sh` pins JDK 21 automatically (see the note below):
+
+```bash
+./build.sh              # clean install + all tests
+./build.sh package      # clean package (skip tests)
+./build.sh test         # tests only
+./build.sh run          # run the app with the dev profile
+```
+
+Raw Maven commands:
+
+```bash
+# build everything (produces both jars)
+mvn clean package
+
+# run the app
+mvn -pl spring-boot-template-app spring-boot:run
+
+# run the packaged fat jar
+java -jar spring-boot-template-app/target/spring-boot-template-app.jar
+
+# run all tests (57 across both modules)
+mvn test
+
+# build only the toolkit
+mvn -pl spring-boot-template-common clean install
+```
+
+> **JDK note**: build with **JDK 21**. The Lombok version managed by Spring Boot
+> 3.2.5 (1.18.32) does not support JDK 23+ javac internals and fails with
+> `TypeTag :: UNKNOWN` on newer JDKs. `build.sh` locates a JDK 21 for you and
+> sets `JAVA_HOME`; set `JAVA_HOME_21` to override the search.
+
+### Artifacts
+
+| Module | Artifact | Purpose |
+| --- | --- | --- |
+| `spring-boot-template-common` | `spring-boot-template-common-2.0.0-SNAPSHOT.jar` | Plain library jar — reusable toolkit |
+| `spring-boot-template-app` | `spring-boot-template-app.jar` | Executable Spring Boot fat jar |
 
 ---
 
 ## JSON Usage
 
 The rest of the codebase **must not** import `com.fasterxml.jackson.*` or
-`com.alibaba.fastjson2.*` directly. Always go through `JsonHelper`:
+`com.alibaba.fastjson2.*` directly. Always go through `JsonHelper`
+(`com.example.template.common.json.JsonHelper`):
 
 ```java
 // plain class
@@ -145,7 +206,7 @@ JsonHelper.setAdapter(new Fastjson2JsonAdapter());
 
 ### Adding a new implementation
 
-1. Implement `util/json/JsonAdapter.java`.
+1. Implement `common/json/adapter/JsonAdapter.java`.
 2. Register the name in `JsonHelper.setAdapterByName(...)`.
 
 ---
@@ -157,9 +218,9 @@ Spring beans via `@EnableRetrofitClients` — the same pattern as MyBatis's
 `@MapperScan`. Host, timeouts, and logging flag are read from
 `clients.<clientName>.*` (sourced from `application.yml` or Apollo).
 
-### Step 1 — annotate the entity with the table
+### Step 1 — annotate the interface
 
-`client/DemoClient.java`:
+`common/http/DemoClient.java`:
 ```java
 @RetrofitClient(clientName = "demo-client")
 public interface DemoClient {
@@ -173,10 +234,10 @@ public interface DemoClient {
 
 ### Step 2 — register the scan package once
 
-`Application.java`:
+`app/Application.java`:
 ```java
 @SpringBootApplication
-@EnableRetrofitClients("com.example.template.client")
+@EnableRetrofitClients("com.example.template.common.http")
 public class Application { ... }
 ```
 
@@ -221,7 +282,7 @@ List<UserDto> users = http.get("demo-client", "/api/users", UserDto.class);
 
 ### Adding a new client
 
-1. Create the interface in the `client/` package and annotate it with
+1. Create the interface in the `common/http/` package and annotate it with
    `@RetrofitClient(clientName = "my-service")`.
 2. Add `clients.my-service.host=...` in application.yml / Apollo.
 
@@ -231,9 +292,9 @@ No Java registration code is needed — the scanner picks it up automatically.
 
 ## MyBatis CRUD — Annotation-Driven
 
-The `mybatis` package ships an annotation-driven CRUD layer. Two flavors:
+The `common/mybatis` package ships an annotation-driven CRUD layer. Two flavours:
 
-| Flavor | Class | Use when |
+| Flavour | Class | Use when |
 | --- | --- | --- |
 | Interface-based | `BaseMapper<T>` | You want a `@Mapper` interface per entity |
 | Programmatic | `SingleEntityMapper<T>` | You want a Spring bean without writing interfaces or XML |
@@ -243,7 +304,7 @@ reflection caching, and the same `AuditorProvider` for audit-field population.
 
 ### Step 1 — annotate the entity
 
-`entity/User.java`:
+`app/entity/User.java`:
 ```java
 @Data @Builder @NoArgsConstructor @AllArgsConstructor
 @Table("users")
@@ -294,7 +355,7 @@ Annotation reference:
 
 ### Step 2a — Interface-based usage (`BaseMapper<T>`)
 
-`mapper/UserMapper.java`:
+`app/mapper/UserMapper.java`:
 ```java
 @Mapper
 public interface UserMapper extends BaseMapper<User> {
@@ -325,7 +386,7 @@ public class UserService {
 
 If you don't want a `@Mapper` interface, declare the bean in a `@Configuration`:
 
-`config/SingleEntityMapperConfig.java`:
+`app/config/SingleEntityMapperConfig.java`:
 ```java
 @Configuration
 public class SingleEntityMapperConfig {
@@ -372,7 +433,7 @@ provider, so one registration covers both flavours.
 
 ### Schema (H2 in tests, MySQL in prod)
 
-`src/test/resources/schema.sql`:
+`app/src/test/resources/schema.sql`:
 ```sql
 CREATE TABLE users (
     id          BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -387,7 +448,7 @@ CREATE TABLE users (
 );
 ```
 
-The MySQL DDL for production lives in `src/main/resources/mock/schema-mysql.sql`.
+The MySQL DDL for production lives in `app/src/main/resources/mock/schema-mysql.sql`.
 
 ### Choosing between `BaseMapper` and `SingleEntityMapper`
 
@@ -401,7 +462,8 @@ The MySQL DDL for production lives in `src/main/resources/mock/schema-mysql.sql`
 
 ## File I/O
 
-All file operations go through `FileHelper`:
+All file operations go through `FileHelper`
+(`com.example.template.common.file.FileHelper`):
 
 ```java
 FileHelper.writeText("config/app.yml", yaml);
@@ -424,26 +486,13 @@ encoding is UTF-8.
 
 ---
 
-## Running
-
-```bash
-# build
-mvn clean package
-
-# run with the dev profile
-mvn spring-boot:run -Dspring-boot.run.profiles=dev
-
-# run the integration tests
-mvn test
-```
-
 ## Apollo
 
 This template assumes Apollo is the source of truth for `clients.*.host`,
-`users.*.created_by` and any `app.*` settings. Apollo's Spring Boot starter is
-**not** bundled to keep the dependency surface minimal — add
+audit "created-by / updated-by" values and any `app.*` settings. Apollo's Spring
+Boot starter is **not** bundled to keep the dependency surface minimal — add
 `apollo-spring-boot-starter` and `@EnableApolloConfig` on a config class to
-wire it in. The `RetrofitClientFactoryBean` and `BaseMapper` / `SingleEntityMapper`
+wire it in. `RetrofitClientFactoryBean`, `BaseMapper` and `SingleEntityMapper`
 all read configuration via Spring's `Environment`, so Apollo overrides flow
 transparently.
 

@@ -1,18 +1,19 @@
 # Spring Boot 3 后端模板 (中文)
 
-一个规范的 Spring Boot 3 后端模板。特点:
+一个规范的 Spring Boot 3 后端模板。项目拆分为 **两个 Maven 模块**:
 
-- JSON 库通过门面 (facade) 隔离,业务代码不直接依赖 Jackson/Fastjson2 的 API
-- 文件 I/O 全部走统一的 `FileHelper`
-- 外部 HTTP 调用统一通过 Retrofit,host 配置由 Apollo 提供
-- 内置 MyBatis 增强层:用注解自动生成单表 CRUD,支持软删除与审计字段
-- 提供两种 CRUD 风格:`BaseMapper<T>`(接口风格) 与 `SingleEntityMapper<T>`(编程式风格)
+- **`spring-boot-template-common`** — 与业务无关的公共工具包
+  (JSON 门面、HTTP 客户端、MyBatis CRUD 增强层、文件 I/O)
+- **`spring-boot-template-app`** — 应用模块(启动类、Controller、Service、领域模型),
+  依赖工具包
 
-> 英文版见 [README.md](./README.md)。两份文档保持同步,内容一致。
+> 英文版见 [README.md](./README.md)。
+> V2 版本说明见 [RELEASE-NOTES-V2.md](./RELEASE-NOTES-V2.md)。
 
 ## 特性一览
 
-- **Spring Boot 3.2** + **Java 17**
+- **Spring Boot 3.2** + **Java 17**(推荐用 JDK 21 构建)
+- **Maven 多模块** — `common` 是普通库 jar,`app` 产出可执行 fat jar
 - **MyBatis** 持久化,测试使用 H2 内存数据库
 - **`BaseMapper<T>`** — 注解驱动的单表 CRUD。`selectById` / `selectAll` / `insert` /
   `updateById` / `deleteById` / `count` 等开箱即用,软删除与审计字段自动处理
@@ -23,78 +24,132 @@
   通过 `json.implementation` 配置一键切换实现
 - **`JsonHelper.toList(String, Class<T>)`** — JSON 数组一键转 `List<T>`,无需写 `TypeReference` 模板代码
 - **`FileHelper`** — 项目内所有文件读写都走这一个工具类
-- **JUnit 5 + Mockito + MockWebServer** 单元测试、切片测试、集成测试
+- **JUnit 5 + Mockito + MockWebServer** — 两个模块共 57 个测试
 
-## 包结构
+## 模块结构
 
 ```
-src/main/java/com/example/template/
-├── Application.java                  # @SpringBootApplication 启动类
-├── client/                           # 外部 HTTP 调用 (Retrofit)
-│   ├── RetrofitClient.java           # @interface 标记
-│   ├── EnableRetrofitClients.java    # @interface, MyBatis 风格的扫描触发器
-│   ├── ClientProperties.java         # 每个 client 的配置(host + 超时)
-│   ├── OkHttpHelper.java             # 即席 OkHttp 封装
-│   ├── RetrofitClientFactoryBean.java # 每个 @RetrofitClient 的 FactoryBean
-│   ├── RetrofitClientRegistrar.java  # ImportBeanDefinitionRegistrar (扫描器)
-│   ├── JsonHelperConverterFactory.java # Retrofit 的 JSON 转换器(用 JsonHelper)
-│   └── DemoClient.java               # @RetrofitClient 示例接口
-├── common/
-│   └── TypeReference.java            # 项目级的泛型类型捕获
-├── config/
-│   ├── JsonConfig.java               # 绑定 json.implementation -> JsonHelper
-│   ├── MyBatisConfig.java
-│   ├── ApolloConfig.java             # app.apollo.* 配置说明
-│   └── SingleEntityMapperConfig.java # SingleEntityMapper 的 @Bean 声明
-├── controller/
-│   ├── UserController.java
-│   └── DemoController.java
-├── dto/
-│   ├── ApiResponse.java
-│   └── UserDto.java
-├── entity/
-│   └── User.java
-├── exception/
-│   ├── NotFoundException.java
-│   └── GlobalExceptionHandler.java
-├── mapper/
-│   └── UserMapper.java               # extends BaseMapper<User> + 自定义方法
-├── mybatis/                          # ← MyBatis 增强层
-│   ├── Table.java                    # @Table("users")
-│   ├── Column.java                   # @Column 覆盖
-│   ├── Id.java                       # @Id
-│   ├── Ignore.java                   # @Ignore (CRUD 中跳过此字段)
-│   ├── LogicDelete.java              # @LogicDelete (软删除)
-│   ├── CreatedAt.java                # @CreatedAt
-│   ├── UpdatedAt.java                # @UpdatedAt
-│   ├── CreatedBy.java                # @CreatedBy
-│   ├── UpdatedBy.java                # @UpdatedBy
-│   ├── AuditorProvider.java          # 提供 "now" 与 "current user"
-│   ├── EntityField.java              # 每个字段的反射元数据(已缓存)
-│   ├── EntityMeta.java               # 每个实体的反射元数据(已缓存)
-│   ├── SqlProvider.java              # SQL 静态构建器
-│   ├── MapperBridge.java             # @XxxProvider 注解的抽象方法
-│   ├── BaseMapper.java               # 接口式 CRUD (T 通过泛型绑定)
-│   └── SingleEntityMapper.java       # 编程式 CRUD (不需要 @Mapper 接口)
-├── service/
-│   ├── UserService.java
-│   └── impl/UserServiceImpl.java
-└── util/
-    ├── JsonHelper.java               # SLF4J 风格 JSON 门面
-    ├── FileHelper.java               # 所有文件 I/O
-    └── json/
-        ├── JsonAdapter.java          # 内部 SPI
-        ├── JacksonJsonAdapter.java
-        ├── Fastjson2JsonAdapter.java
-        └── JsonException.java
+spring-boot-template/                       # 父 POM (packaging: pom)
+├── pom.xml
+├── README.md
+├── README.zh-CN.md
+├── RELEASE-NOTES-V2.md
+│
+├── spring-boot-template-common/            # ← 公共工具包 (普通 jar)
+│   └── src/main/java/com/example/template/common/
+│       ├── json/                          # JSON 门面
+│       │   ├── JsonHelper.java
+│       │   ├── TypeReference.java
+│       │   └── adapter/
+│       │       ├── JsonAdapter.java       # 内部 SPI
+│       │       ├── JacksonJsonAdapter.java
+│       │       ├── Fastjson2JsonAdapter.java
+│       │       └── JsonException.java
+│       ├── http/                          # 外部 HTTP 客户端 (Retrofit)
+│       │   ├── RetrofitClient.java        # @interface 标记
+│       │   ├── EnableRetrofitClients.java # @interface, 扫描触发器
+│       │   ├── RetrofitClientRegistrar.java
+│       │   ├── RetrofitClientFactoryBean.java
+│       │   ├── ClientProperties.java      # host + 超时统一配置
+│       │   ├── OkHttpHelper.java          # 即席 OkHttp 封装
+│       │   ├── JsonHelperConverterFactory.java
+│       │   └── DemoClient.java            # 示例客户端接口
+│       ├── mybatis/                       # MyBatis CRUD 增强层
+│       │   ├── Table.java                 # @Table("users")
+│       │   ├── Column.java                # @Column 覆盖
+│       │   ├── Id.java                    # @Id
+│       │   ├── Ignore.java                # @Ignore (跳过字段)
+│       │   ├── LogicDelete.java           # @LogicDelete (软删除)
+│       │   ├── CreatedAt.java             # @CreatedAt
+│       │   ├── UpdatedAt.java             # @UpdatedAt
+│       │   ├── CreatedBy.java             # @CreatedBy
+│       │   ├── UpdatedBy.java             # @UpdatedBy
+│       │   ├── AuditorProvider.java       # "now" + "current user" 提供者
+│       │   ├── EntityField.java           # 字段级元数据缓存
+│       │   ├── EntityMeta.java            # 实体级元数据缓存
+│       │   ├── SqlProvider.java           # SQL 构建器
+│       │   ├── MapperBridge.java          # @XxxProvider 抽象方法
+│       │   ├── BaseMapper.java            # 接口式 CRUD
+│       │   └── SingleEntityMapper.java    # 编程式 CRUD
+│       └── file/                          # 文件 I/O
+│           ├── FileHelper.java
+│           └── FileHelperException.java
+│
+└── spring-boot-template-app/               # ← 应用模块 (fat jar)
+    └── src/main/java/com/example/template/app/
+        ├── Application.java               # @SpringBootApplication 启动类
+        ├── config/
+        │   ├── JsonConfig.java            # 绑定 json.implementation -> JsonHelper
+        │   ├── MyBatisConfig.java
+        │   ├── ApolloConfig.java          # app.apollo.* 配置说明
+        │   └── SingleEntityMapperConfig.java
+        ├── controller/
+        │   ├── UserController.java
+        │   └── DemoController.java
+        ├── service/
+        │   ├── UserService.java
+        │   └── impl/UserServiceImpl.java
+        ├── dto/
+        │   ├── ApiResponse.java
+        │   └── UserDto.java
+        ├── entity/
+        │   └── User.java
+        ├── exception/
+        │   ├── NotFoundException.java
+        │   └── GlobalExceptionHandler.java
+        └── mapper/
+            └── UserMapper.java            # extends BaseMapper<User>
 ```
+
+## 构建
+
+项目自带 `build.sh`,会自动定位并使用 JDK 21 (见下方说明):
+
+```bash
+./build.sh              # clean install + 跑全部测试
+./build.sh package      # clean package (跳过测试)
+./build.sh test         # 只跑测试
+./build.sh run          # 用 dev 配置运行应用
+```
+
+原始 Maven 命令:
+
+```bash
+# 构建全部模块 (产出两个 jar)
+mvn clean package
+
+# 运行应用
+mvn -pl spring-boot-template-app spring-boot:run
+
+# 运行打好的可执行包
+java -jar spring-boot-template-app/target/spring-boot-template-app.jar
+
+# 运行所有测试 (两个模块共 57 个)
+mvn test
+
+# 只构建工具包
+mvn -pl spring-boot-template-common clean install
+```
+
+> **JDK 说明**: 请使用 **JDK 21** 构建。Spring Boot 3.2.5 管理的 Lombok 1.18.32
+> 不支持 JDK 23+ 的 javac 内部 API,在更新的 JDK 上会出现
+> `TypeTag :: UNKNOWN` 编译错误。`build.sh` 会自动查找 JDK 21 并设置
+> `JAVA_HOME`;可用 `JAVA_HOME_21` 环境变量覆盖查找结果。
+
+### 构建产物
+
+| 模块 | 产物 | 用途 |
+| --- | --- | --- |
+| `spring-boot-template-common` | `spring-boot-template-common-2.0.0-SNAPSHOT.jar` | 普通库 jar,可被其它项目复用 |
+| `spring-boot-template-app` | `spring-boot-template-app.jar` | 可执行 Spring Boot fat jar |
 
 ---
 
 ## JSON 用法
 
 业务代码 **不得** 直接 `import com.fasterxml.jackson.*` 或 `com.alibaba.fastjson2.*`。
-所有 JSON 操作都通过 `JsonHelper`:
+所有 JSON 操作都通过 `JsonHelper`
+(`com.example.template.common.json.JsonHelper`):
 
 ```java
 // 普通类
@@ -142,7 +197,7 @@ JsonHelper.setAdapter(new Fastjson2JsonAdapter());
 
 ### 添加新实现
 
-1. 实现 `util/json/JsonAdapter.java`。
+1. 实现 `common/json/adapter/JsonAdapter.java`。
 2. 在 `JsonHelper.setAdapterByName(...)` 中注册名称。
 
 ---
@@ -155,7 +210,7 @@ Spring Bean — 模式与 MyBatis 的 `@MapperScan` 相同。Host、超时、日
 
 ### 第 1 步 — 在接口上加注解
 
-`client/DemoClient.java`:
+`common/http/DemoClient.java`:
 ```java
 @RetrofitClient(clientName = "demo-client")
 public interface DemoClient {
@@ -169,10 +224,10 @@ public interface DemoClient {
 
 ### 第 2 步 — 在启动类上启用扫描
 
-`Application.java`:
+`app/Application.java`:
 ```java
 @SpringBootApplication
-@EnableRetrofitClients("com.example.template.client")
+@EnableRetrofitClients("com.example.template.common.http")
 public class Application { ... }
 ```
 
@@ -217,7 +272,7 @@ List<UserDto> users = http.get("demo-client", "/api/users", UserDto.class);
 
 ### 新增一个 client
 
-1. 在 `client/` 包下创建接口,加上 `@RetrofitClient(clientName = "my-service")`。
+1. 在 `common/http/` 包下创建接口,加上 `@RetrofitClient(clientName = "my-service")`。
 2. 在 `application.yml` / Apollo 中添加 `clients.my-service.host=...`。
 
 不需要任何 Java 注册代码 — 扫描器会自动发现并注册。
@@ -226,7 +281,7 @@ List<UserDto> users = http.get("demo-client", "/api/users", UserDto.class);
 
 ## MyBatis CRUD — 注解驱动
 
-`mybatis` 包提供了一套基于注解的 CRUD 层。两种风格:
+`common/mybatis` 包提供了一套基于注解的 CRUD 层。两种风格:
 
 | 风格 | 类 | 使用场景 |
 | --- | --- | --- |
@@ -238,7 +293,7 @@ List<UserDto> users = http.get("demo-client", "/api/users", UserDto.class);
 
 ### 第 1 步 — 在实体类上加注解
 
-`entity/User.java`:
+`app/entity/User.java`:
 ```java
 @Data @Builder @NoArgsConstructor @AllArgsConstructor
 @Table("users")
@@ -289,7 +344,7 @@ public class User implements Serializable {
 
 ### 第 2 步 (风格 A) — 接口式用法 `BaseMapper<T>`
 
-`mapper/UserMapper.java`:
+`app/mapper/UserMapper.java`:
 ```java
 @Mapper
 public interface UserMapper extends BaseMapper<User> {
@@ -320,7 +375,7 @@ public class UserService {
 
 不想写 `@Mapper` 接口,在 `@Configuration` 里直接声明 Bean:
 
-`config/SingleEntityMapperConfig.java`:
+`app/config/SingleEntityMapperConfig.java`:
 ```java
 @Configuration
 public class SingleEntityMapperConfig {
@@ -366,7 +421,7 @@ provider,所以一次注册同时覆盖两种风格。
 
 ### Schema (测试用 H2,生产用 MySQL)
 
-`src/test/resources/schema.sql`:
+`app/src/test/resources/schema.sql`:
 ```sql
 CREATE TABLE users (
     id          BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -381,7 +436,7 @@ CREATE TABLE users (
 );
 ```
 
-生产环境的 MySQL DDL 在 `src/main/resources/mock/schema-mysql.sql`。
+生产环境的 MySQL DDL 在 `app/src/main/resources/mock/schema-mysql.sql`。
 
 ### `BaseMapper` 与 `SingleEntityMapper` 怎么选?
 
@@ -395,7 +450,8 @@ CREATE TABLE users (
 
 ## 文件 I/O
 
-项目里所有文件操作都通过 `FileHelper`:
+项目里所有文件操作都通过 `FileHelper`
+(`com.example.template.common.file.FileHelper`):
 
 ```java
 FileHelper.writeText("config/app.yml", yaml);
@@ -417,19 +473,6 @@ FileHelper.openInputStream("data.csv");             // 流式读取
 
 ---
 
-## 运行
-
-```bash
-# 编译打包
-mvn clean package
-
-# 用 dev 配置运行
-mvn spring-boot:run -Dspring-boot.run.profiles=dev
-
-# 运行所有测试
-mvn test
-```
-
 ## Apollo 配置中心
 
 模板默认假设 Apollo 是 `clients.*.host`、审计字段的"创建者/修改者"以及所有
@@ -444,3 +487,4 @@ IntelliJ IDEA 2025.3 已配置好(见 `~/.local/bin/idea`)。`IntelliJ IDEA → 
 项目根目录即可,Maven 与 JDK 21 会被自动识别。
 
 > 本文档为中文版,与 [README.md](./README.md) 保持同步。
+> V2 版本说明见 [RELEASE-NOTES-V2.md](./RELEASE-NOTES-V2.md)。

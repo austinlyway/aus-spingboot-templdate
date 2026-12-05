@@ -1,0 +1,4 @@
+# Test resource for the common module — verifies FileHelper classpath reading.
+common:
+  module: spring-boot-template-common
+  purpose: classpath-read-test
