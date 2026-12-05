@@ -1,5 +1,6 @@
-package com.example.template.common.http;
+package com.example.template.app.client;
 
+import com.example.template.common.http.RetrofitClient;
 import retrofit2.Call;
 import retrofit2.http.GET;
 import retrofit2.http.Query;

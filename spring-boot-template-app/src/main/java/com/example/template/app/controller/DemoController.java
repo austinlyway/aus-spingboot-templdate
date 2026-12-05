@@ -1,6 +1,6 @@
 package com.example.template.app.controller;
 
-import com.example.template.common.http.DemoClient;
+import com.example.template.app.client.DemoClient;
 import com.example.template.app.dto.ApiResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.GetMapping;
