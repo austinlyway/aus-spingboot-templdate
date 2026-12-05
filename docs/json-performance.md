@@ -195,7 +195,9 @@ was unaffected after the caches were populated (Jackson 4.2 M TPS, fastjson2
   registration under contention): **0 errors, 0 mismatches**.
 * No deadlock, livelock, or exception occurred in any run.
 
-## 8. Behavioural difference found while verifying (not a performance issue)
+## 8. Behavioural differences found while verifying (not performance issues)
+
+### 8.1 `Map.class` targets
 
 `JsonHelper.fromJson(json, Map.class)` returns:
 
@@ -210,6 +212,27 @@ Values are identical; only key order changes. fastjson2 2.0.47 has no
 `JSONReader.Feature` for ordered maps, so code that depends on key order must
 request `LinkedHashMap.class` explicitly (that target preserves order on both
 adapters) or use a typed DTO.
+
+### 8.2 Key order for POJOs differs between the two adapters
+
+For the same DTO the two adapters emit the same values in a different order:
+Jackson follows field declaration order, fastjson2 sorts keys alphabetically.
+
+```
+jackson   {"id":1,"timestamp":...,"name":"name-1","active":true,"score":1.25}
+fastjson2 {"active":true,"id":1,"name":"name-1","score":1.25,"timestamp":...}
+```
+
+Anything that hashes, signs, caches or diffs the JSON text must not assume the
+two implementations are byte-identical.
+
+### 8.3 `useJacksonAnnotation` default
+
+`Fastjson2AnnotationSupport.initialize()` calls
+`JSONFactory.setUseJacksonAnnotation(true)`. In fastjson2 2.0.47 that flag is
+already `true` by default (verified in a fresh JVM), so the call is a no-op for
+this version; the "raw fastjson2" baseline below therefore already includes
+Jackson-annotation compatibility.
 
 ## 9. One-off JVM crash observed
 
@@ -230,14 +253,143 @@ completed cleanly. The log is kept outside the repository
 JVM/fastjson2 native-memory issue and capture `-XX:+HeapDumpOnOutOfMemoryError`
 plus the hs_err file.
 
-## 10. Caveats
+## 10. Cost of the wrapper itself (raw library vs adapter vs facade)
+
+`wrap` / `wrapSeq` / `wrapAlloc` modes measure three layers that all run their own
+code path:
+
+| Layer | What runs |
+| --- | --- |
+| `RAW` | the library directly (`ObjectMapper` configured exactly like the adapter but without the project introspector; `JSON.toJSONString` / `JSON.parseObject`) |
+| `ADAPTER` | `JacksonJsonAdapter` / `Fastjson2JsonAdapter` |
+| `FACADE` | `JsonHelper.toJson` / `fromJson` (adds one volatile read + interface dispatch) |
+
+8 threads, 2 s per cell, 2 s warmup, average of two runs.
+
+### 10.1 Jackson — the wrapper is free
+
+| Shape | Op | RAW | ADAPTER | FACADE | ADAPTER vs RAW |
+| --- | --- | --- | --- | --- | --- |
+| flat | SERIALIZE | 38.17 M | 36.79 M | 36.34 M | −3.6 % |
+| flat | DESERIALIZE | 17.03 M | 15.97 M | 17.19 M | −6.2 % |
+| flat | ROUNDTRIP | 11.39 M | 11.73 M | 11.45 M | +3.0 % |
+| user | SERIALIZE | 17.33 M | 18.63 M | 17.41 M | +7.5 % |
+| user | DESERIALIZE | 5.90 M | 7.86 M | 8.47 M | +33.3 % |
+| user | ROUNDTRIP | 4.87 M | 5.23 M | 4.52 M | +7.4 % |
+| nested | SERIALIZE | 11.60 M | 12.41 M | 12.50 M | +7.0 % |
+| nested | DESERIALIZE | 5.17 M | 5.11 M | 5.29 M | −1.2 % |
+| nested | ROUNDTRIP | 3.56 M | 3.64 M | 3.38 M | +2.2 % |
+| large | SERIALIZE | 0.250 M | 0.274 M | 0.295 M | +9.2 % |
+| large | DESERIALIZE | 0.135 M | 0.132 M | 0.119 M | −2.3 % |
+| large | ROUNDTRIP | 0.087 M | 0.096 M | 0.097 M | +9.8 % |
+| map | SERIALIZE | 14.61 M | 13.81 M | 14.44 M | −5.5 % |
+| map | DESERIALIZE | 6.80 M | 6.59 M | 6.28 M | −3.0 % |
+| map | ROUNDTRIP | 3.74 M | 4.08 M | 4.45 M | +9.1 % |
+| record | SERIALIZE | 39.01 M | 36.60 M | 33.64 M | −6.2 % |
+| record | DESERIALIZE | 13.67 M | 14.77 M | 13.66 M | +8.1 % |
+| record | ROUNDTRIP | 9.13 M | 10.47 M | 10.74 M | +14.7 % |
+
+Differences are in both directions and within run-to-run noise (±10 %); allocation
+per operation is **byte-for-byte identical** between RAW, ADAPTER and FACADE for
+every non-annotated shape (`flat` 664/664/664 B, `large` 19 920 B serialize,
+`nested` 3 144 B round-trip). The project introspector only participates in
+Jackson's serializer/deserializer construction, which Jackson caches. `user`
+deserialization is *faster* wrapped, because the wrapped input JSON has fewer
+fields (the ignored field is absent) — inputs differ, so that cell is not
+apples-to-apples.
+
+### 10.2 fastjson2 — the wrapper is expensive, and the cost depends on the type
+
+`RAW(pre)` = no fastjson2 adapter exists in the JVM yet, so no annotation wrapper
+is registered. `RAW(post)` = measured after adapters exist.
+
+| Shape | Op | RAW(pre) | RAW(post) | ADAPTER | FACADE | ADAPTER vs RAW(pre) |
+| --- | --- | --- | --- | --- | --- | --- |
+| flat | SERIALIZE | 40.32 M | 59.09 M | 23.14 M | 28.91 M | −42.6 % |
+| flat | DESERIALIZE | 75.74 M | 69.64 M | 64.38 M | 63.75 M | −15.0 % |
+| flat | ROUNDTRIP | 33.50 M | 36.34 M | 18.65 M | 19.33 M | −44.3 % |
+| user | SERIALIZE | 30.72 M | 32.57 M | 6.23 M | 6.01 M | −79.7 % |
+| user | DESERIALIZE | 36.89 M | 4.76 M | 4.76 M | 4.81 M | −87.1 % |
+| user | ROUNDTRIP | 17.02 M | 2.74 M | 2.49 M | 2.83 M | −85.3 % |
+| nested | SERIALIZE | 17.59 M | 17.61 M | 8.13 M | 6.91 M | −53.8 % |
+| nested | DESERIALIZE | 21.31 M | 19.97 M | 18.37 M | 18.19 M | −13.8 % |
+| nested | ROUNDTRIP | 7.71 M | 8.09 M | 4.57 M | 4.85 M | −40.7 % |
+| large | SERIALIZE | 0.479 M | 0.490 M | 0.149 M | 0.156 M | −68.8 % |
+| large | DESERIALIZE | 0.459 M | 0.445 M | 0.462 M | 0.452 M | +0.8 % |
+| large | ROUNDTRIP | 0.248 M | 0.225 M | 0.120 M | 0.108 M | −51.7 % |
+| map | SERIALIZE | 18.84 M | 16.94 M | 11.40 M | 12.44 M | −39.5 % |
+| map | DESERIALIZE | 10.17 M | 10.00 M | 9.39 M | 9.44 M | −7.7 % |
+| map | ROUNDTRIP | 6.04 M | 5.23 M | 5.17 M | 5.32 M | −14.4 % |
+| record | SERIALIZE | 55.98 M | 52.65 M | 10.45 M | 11.78 M | −81.3 % |
+| record | DESERIALIZE | 33.69 M | 7.53 M | 7.98 M | 8.26 M | −76.3 % |
+| record | ROUNDTRIP | 18.79 M | 5.78 M | 4.46 M | 3.78 M | −76.3 % |
+
+Reading of the `RAW(post)` column: for **non-annotated** shapes nothing is
+registered, so `RAW(post) ≈ RAW(pre)` (the gap on `flat` serialize is JIT/ordering
+noise, both runs agree: 40.1–40.6 M pre vs 56.2–62.0 M post). For **annotated**
+shapes (`user`, `record`) `RAW(post)` collapses to the wrapped cost, because
+wrapper registration is **global**: once any fastjson2 adapter has serialized the
+type, even a direct `JSON.toJSONString` call pays the wrapper.
+
+`wrapSeq` interleaves the layers for one shape/op to remove ordering effects
+(2 s each, 8 threads):
+
+```
+user   SERIALIZE:  raw(no adapter) 33.9 M | adapter 5.18 M | raw(after registration) 6.83 M
+                   | facade 5.81 M | adapter 6.24 M | raw 6.21 M
+nested SERIALIZE:  raw 18.2 M | adapter 7.36 M | raw 16.8 M | facade 7.21 M
+                   | adapter 5.76 M | raw 19.9 M
+```
+
+Allocation per operation (single thread, `wrapAlloc`):
+
+| Shape | Op | jackson RAW/ADAPTER/FACADE | fastjson2 RAW | fastjson2 ADAPTER | Δ |
+| --- | --- | --- | --- | --- | --- |
+| flat | SERIALIZE | 664 / 664 / 664 | 280 | 744 | +464 |
+| nested | SERIALIZE | 1 032 / 1 032 / 1 032 | 568 | 1 720 | +1 152 |
+| large | SERIALIZE | 19 920 / 19 920 / 19 920 | 19 360 | 40 496 | +21 136 |
+| map | SERIALIZE | 776 / 776 / 776 | 408 | 824 | +416 |
+| nested | DESERIALIZE | 2 112 / 2 112 / 2 112 | 1 336 | 1 336 | 0 |
+| large | DESERIALIZE | 66 280 / 66 280 / 66 280 | 57 552 | 57 552 | 0 |
+| large | ROUNDTRIP | 86 200 / 86 200 / 86 200 | 76 912 | 98 048 | +21 136 |
+
+The extra fastjson2 bytes are entirely the per-call `prepareForSerialization`
+walk (identity `visited` set plus traversal); deserialization adds nothing.
+
+### 10.3 Verdict
+
+* **Jackson (the default adapter): wrapping is free.** No measurable throughput
+  cost, no extra allocation, and the facade adds one volatile read. Using
+  `JsonHelper` instead of a raw `ObjectMapper` is justified.
+* **fastjson2, non-annotated types: deserialization is fine (−0 % to −16 %,
+  zero extra allocation); serialization is not (−40 % to −69 %, up to +21 KB of
+  garbage per call).** The cause is the per-call object-graph walk, not the
+  annotations.
+* **fastjson2, annotated types: −76 % to −87 % in both directions.** This is the
+  cost of the annotation bridge design itself, not of the walk:
+  `AnnotatedObjectWriter` builds a `LinkedHashMap` per object and re-runs
+  `prepareForSerialization` for every field value (the outer walk already
+  covered them), and `AnnotatedObjectReader` reads into a `JSONObject`,
+  normalizes it, serializes it back to text and re-parses it.
+* **Mixing raw fastjson2 with the facade is not a workaround**: registration is
+  global, so a raw call becomes both slower and semantically different (it starts
+  emitting the annotated form) once the adapter has touched that type.
+
+## 11. Caveats
 
 * Single machine, single JVM, no network or database in the loop.
-* `matrix`/`scale` throughput figures are best-case (fully warmed, in-process);
-  they are not end-to-end service capacity.
+* `matrix`/`scale`/`wrap` throughput figures are best-case (fully warmed,
+  in-process); they are not end-to-end service capacity.
 * Latency percentiles come from a coarse histogram (1 µs resolution below 2 ms,
   2 ms buckets above), sampled every 8th operation.
 * `p99.9` values at or near 2 048 µs mean "at or above the top bucket", not an
   exact value.
 * The `-Xmx512m` sustained runs are deliberately tight; production heap sizing
   changes GC frequency, not the retention numbers.
+* Layer comparisons for annotated shapes are not apples-to-apples: the raw layer
+  produces different JSON (see §8 and `wrapCheck`), so those cells measure the
+  price of the annotation feature rather than pure overhead.
+* Short windows (2 s per cell) leave roughly ±10 % run-to-run noise on the
+  fastest shapes; the interleaved `wrapSeq` mode is the reliable way to compare
+  two layers.
+

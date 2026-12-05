@@ -1,7 +1,9 @@
 package com.example.template.common.json.bench;
 
 import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONFactory;
 import com.example.template.common.json.JsonHelper;
+import com.example.template.common.json.adapter.Fastjson2JsonAdapter;
 import com.example.template.common.json.adapter.JacksonJsonAdapter;
 import com.example.template.common.json.annotation.JsonFieldDeserializer;
 import com.example.template.common.json.annotation.JsonFieldSerializer;
@@ -11,6 +13,10 @@ import com.example.template.common.json.annotation.JsonName;
 import com.example.template.common.json.annotation.JsonUsing;
 import com.example.template.common.json.support.JsonMetadata;
 import com.example.template.common.json.support.fastjson2.Fastjson2AnnotationSupport;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.description.annotation.AnnotationDescription;
 import net.bytebuddy.description.modifier.Visibility;
@@ -33,6 +39,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.IntFunction;
+import java.util.function.Supplier;
 
 /**
  * Real load/latency/memory benchmark for the project JSON facade.
@@ -74,6 +81,13 @@ public final class JsonBench {
             case "sizes" -> sizes();
             case "verify" -> verify();
             case "mapdiff" -> mapDiff();
+            case "wrap" -> wrap(args.length > 1 ? args[1] : "all",
+                    args.length > 2 ? Integer.parseInt(args[2]) : 8,
+                    args.length > 3 ? Integer.parseInt(args[3]) : 4);
+            case "wrapAlloc" -> wrapAlloc(args.length > 1 ? args[1] : "all");
+            case "wrapSeq" -> wrapSeq(args[1], args[2],
+                    Integer.parseInt(args[3]), Integer.parseInt(args[4]));
+            case "wrapCheck" -> wrapCheck();
             case "manyTypes" -> manyTypes(
                     args.length > 1 ? Integer.parseInt(args[1]) : 2000,
                     args.length > 2 ? Integer.parseInt(args[2]) : 500);
@@ -82,7 +96,8 @@ public final class JsonBench {
                             + "sustain <adapter> <shape> <seconds> <targetTps> | "
                             + "sustainmix <adapter> <seconds> <targetTps> | coldstart | "
                             + "scale <shape> | scaleParts <shape> | alloc | sizes | verify | "
-                            + "mapdiff | manyTypes [total] [batch]");
+                            + "mapdiff | manyTypes [total] [batch] | "
+                            + "wrap [shape|all] [threads] [seconds] | wrapAlloc [shape|all] | wrapCheck");
         }
     }
 
@@ -227,6 +242,317 @@ public final class JsonBench {
                         + " threads=" + threads + " perThread=" + iterations
                         + " mismatches=" + mismatches.get()
                         + " errors=" + (failure.get() == null ? "none" : failure.get()));
+            }
+        }
+        JsonHelper.setAdapter(new JacksonJsonAdapter());
+    }
+
+    // ------------------------------------------------------------
+    // Wrapping overhead: raw library vs adapter vs JsonHelper facade
+    // ------------------------------------------------------------
+
+    /**
+     * Baseline "unwrapped" Jackson: identical feature configuration to
+     * {@link JacksonJsonAdapter} but without the project annotation introspector.
+     */
+    private static ObjectMapper rawJacksonMapper() {
+        ObjectMapper mapper = new ObjectMapper();
+        mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        mapper.configure(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS, false);
+        mapper.registerModule(new JavaTimeModule());
+        return mapper;
+    }
+
+    private static String rawJacksonToJson(ObjectMapper mapper, Object value) {
+        try {
+            return mapper.writeValueAsString(value);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static Object rawJacksonFromJson(ObjectMapper mapper, String json, Class<?> type) {
+        try {
+            return mapper.readValue(json, type);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private enum Layer { RAW, ADAPTER, FACADE }
+
+    /** Serialize/deserialize pair for one layer, so every layer runs its own code path. */
+    private record LayerOps(java.util.function.Function<Object, String> ser,
+                            java.util.function.BiFunction<String, Class<?>, Object> de) {
+    }
+
+    private static LayerOps rawJacksonOps(ObjectMapper mapper) {
+        return new LayerOps(o -> rawJacksonToJson(mapper, o),
+                (json, type) -> rawJacksonFromJson(mapper, json, type));
+    }
+
+    private static LayerOps jacksonAdapterOps(JacksonJsonAdapter adapter) {
+        return new LayerOps(adapter::toJson, adapter::fromJson);
+    }
+
+    private static LayerOps fastjson2AdapterOps(Fastjson2JsonAdapter adapter) {
+        return new LayerOps(adapter::toJson, adapter::fromJson);
+    }
+
+    private static LayerOps rawFastjson2Ops() {
+        return new LayerOps(JSON::toJSONString, JSON::parseObject);
+    }
+
+    private static LayerOps facadeOps() {
+        return new LayerOps(JsonHelper::toJson, JsonHelper::fromJson);
+    }
+
+    private static Stats measureOps(String label, LayerOps ops, Case c, Op op,
+                                    int threads, int seconds) throws Exception {
+        Object fixed = c.pool[0];
+        // Each layer deserializes the JSON it produces itself.
+        String input = ops.ser().apply(fixed);
+        Supplier<Object> task = switch (op) {
+            case SERIALIZE -> () -> ops.ser().apply(fixed);
+            case DESERIALIZE -> () -> ops.de().apply(input, c.type);
+            default -> () -> ops.de().apply(ops.ser().apply(fixed), c.type);
+        };
+        runValue("warmup", task, threads, 2);
+        return runValue(label, task, threads, seconds);
+    }
+
+    private static void wrap(String shapeFilter, int threads, int seconds) throws Exception {
+        List<Case> cases = cases();
+        List<Case> selected = new ArrayList<>();
+        for (Case c : cases) {
+            if (shapeFilter.equals("all") || c.name.equals(shapeFilter)) {
+                selected.add(c);
+            }
+        }
+
+        System.out.println("# wrap: raw library vs project adapter vs JsonHelper facade"
+                + " (threads=" + threads + ", seconds=" + seconds + ")");
+        System.out.println("# fastjson2 useJacksonAnnotation at start = " + jacksonAnnotationFlag());
+
+        // --- 1. fastjson2 raw, before any fastjson2 adapter exists in this JVM.
+        for (Case c : selected) {
+            for (Op op : Op.values()) {
+                Stats raw = measureOps("f2-raw-pre", rawFastjson2Ops(), c, op, threads, seconds);
+                printWrap("fastjson2", c.name, op, Layer.RAW, raw, raw, "pre");
+            }
+        }
+
+        ObjectMapper rawJackson = rawJacksonMapper();
+        JacksonJsonAdapter jacksonAdapter = new JacksonJsonAdapter();
+        Fastjson2JsonAdapter fastjson2Adapter = new Fastjson2JsonAdapter();
+        System.out.println("# fastjson2 useJacksonAnnotation after adapters = "
+                + jacksonAnnotationFlag());
+
+        // --- 2. Jackson: raw mapper vs adapter vs facade.
+        for (Case c : selected) {
+            for (Op op : Op.values()) {
+                Stats raw = measureOps("j-raw", rawJacksonOps(rawJackson), c, op, threads, seconds);
+                printWrap("jackson", c.name, op, Layer.RAW, raw, raw, "");
+                Stats adapter = measureOps("j-adapter", jacksonAdapterOps(jacksonAdapter),
+                        c, op, threads, seconds);
+                printWrap("jackson", c.name, op, Layer.ADAPTER, adapter, raw, "");
+                JsonHelper.setAdapter(jacksonAdapter);
+                Stats facade = measureOps("j-facade", facadeOps(), c, op, threads, seconds);
+                printWrap("jackson", c.name, op, Layer.FACADE, facade, raw, "");
+            }
+        }
+
+        // --- 3. fastjson2: raw (wrappers may now be registered) vs adapter vs facade.
+        for (Case c : selected) {
+            for (Op op : Op.values()) {
+                Stats raw = measureOps("f2-raw-post", rawFastjson2Ops(), c, op, threads, seconds);
+                printWrap("fastjson2", c.name, op, Layer.RAW, raw, raw, "post");
+                Stats adapter = measureOps("f2-adapter", fastjson2AdapterOps(fastjson2Adapter),
+                        c, op, threads, seconds);
+                printWrap("fastjson2", c.name, op, Layer.ADAPTER, adapter, raw, "");
+                JsonHelper.setAdapter(fastjson2Adapter);
+                Stats facade = measureOps("f2-facade", facadeOps(), c, op, threads, seconds);
+                printWrap("fastjson2", c.name, op, Layer.FACADE, facade, raw, "");
+            }
+        }
+        JsonHelper.setAdapter(new JacksonJsonAdapter());
+    }
+
+    /**
+     * Ordered sequence for one shape/op, to separate "layer cost" from
+     * "state changed by an earlier layer" (wrapper registration is global).
+     */
+    private static void wrapSeq(String shape, String opName, int threads, int seconds)
+            throws Exception {
+        Case c = cases().stream().filter(x -> x.name.equals(shape)).findFirst().orElseThrow();
+        Op op = Op.valueOf(opName);
+        Object fixed = c.pool[0];
+        System.out.println("# wrapSeq shape=" + shape + " op=" + op
+                + " threads=" + threads + " seconds=" + seconds);
+
+        step("1 raw (no adapter exists)", rawFastjson2Ops(), c, op, threads, seconds, fixed);
+        Fastjson2JsonAdapter adapter = new Fastjson2JsonAdapter();
+        step("2 adapter", fastjson2AdapterOps(adapter), c, op, threads, seconds, fixed);
+        step("3 raw (after registration)", rawFastjson2Ops(), c, op, threads, seconds, fixed);
+        JsonHelper.setAdapter(adapter);
+        step("4 facade", facadeOps(), c, op, threads, seconds, fixed);
+        step("5 adapter again", fastjson2AdapterOps(adapter), c, op, threads, seconds, fixed);
+        step("6 raw again", rawFastjson2Ops(), c, op, threads, seconds, fixed);
+        JsonHelper.setAdapter(new JacksonJsonAdapter());
+    }
+
+    private static void step(String label, LayerOps ops, Case c, Op op, int threads, int seconds,
+                             Object fixed) throws Exception {
+        String sample = ops.ser().apply(fixed);
+        Stats s = measureOps(label, ops, c, op, threads, seconds);
+        System.out.printf(Locale.ROOT,
+                "WRAPSEQ step=%s tps=%.0f p50us=%d p99us=%d sample=%s%n",
+                label, s.tps(), s.percentile(0.50), s.percentile(0.99), sample);
+    }
+
+    private static void printWrap(String lib, String shape, Op op, Layer layer,
+                                  Stats stats, Stats raw, String tag) {
+        double vsRaw = 100.0 * (stats.tps() - raw.tps()) / raw.tps();
+        System.out.printf(Locale.ROOT,
+                "WRAP lib=%s shape=%s op=%s layer=%s tag=%s tps=%.0f vsRawPct=%+.1f "
+                        + "p50us=%d p90us=%d p99us=%d p999us=%d maxus=%d%n",
+                lib, shape, op, layer, tag.isEmpty() ? "-" : tag, stats.tps(), vsRaw,
+                stats.percentile(0.50), stats.percentile(0.90), stats.percentile(0.99),
+                stats.percentile(0.999), stats.max());
+    }
+
+    private static String jacksonAnnotationFlag() {
+        try {
+            return String.valueOf(JSONFactory.class
+                    .getMethod("isUseJacksonAnnotation").invoke(null));
+        } catch (ReflectiveOperationException e) {
+            return "unknown";
+        }
+    }
+
+    private static void wrapAlloc(String shapeFilter) throws Exception {
+        java.lang.management.ThreadMXBean bean = ManagementFactory.getThreadMXBean();
+        if (!(bean instanceof com.sun.management.ThreadMXBean sun)) {
+            System.out.println("ALLOC unsupported");
+            return;
+        }
+        List<Case> cases = cases();
+        ObjectMapper rawJackson = rawJacksonMapper();
+        JacksonJsonAdapter jacksonAdapter = new JacksonJsonAdapter();
+        Fastjson2JsonAdapter fastjson2Adapter = new Fastjson2JsonAdapter();
+        System.out.println("# allocated bytes per operation, single thread, by layer");
+        for (Case c : cases) {
+            if (!shapeFilter.equals("all") && !c.name.equals(shapeFilter)) {
+                continue;
+            }
+            Object fixed = c.pool[0];
+            // Each layer deserializes the JSON it would itself produce.
+            String rawJacksonJson = rawJacksonToJson(rawJackson, fixed);
+            String wrappedJacksonJson = jacksonAdapter.toJson(fixed);
+            JsonHelper.setAdapter(jacksonAdapter);
+            String facadeJacksonJson = JsonHelper.toJson(fixed);
+            String rawFastjson2Json = JSON.toJSONString(fixed);
+            String wrappedFastjson2Json = fastjson2Adapter.toJson(fixed);
+            JsonHelper.setAdapter(fastjson2Adapter);
+            String facadeFastjson2Json = JsonHelper.toJson(fixed);
+
+            for (Op op : Op.values()) {
+                allocLine(sun, "jackson", Layer.RAW, c, op,
+                        () -> switch (op) {
+                            case SERIALIZE -> rawJacksonToJson(rawJackson, fixed);
+                            case DESERIALIZE -> rawJacksonFromJson(rawJackson,
+                                    rawJacksonJson, c.type);
+                            default -> rawJacksonFromJson(rawJackson,
+                                    rawJacksonToJson(rawJackson, fixed), c.type);
+                        });
+                allocLine(sun, "jackson", Layer.ADAPTER, c, op,
+                        () -> switch (op) {
+                            case SERIALIZE -> jacksonAdapter.toJson(fixed);
+                            case DESERIALIZE -> jacksonAdapter.fromJson(
+                                    wrappedJacksonJson, c.type);
+                            default -> jacksonAdapter.fromJson(
+                                    jacksonAdapter.toJson(fixed), c.type);
+                        });
+                JsonHelper.setAdapter(jacksonAdapter);
+                allocLine(sun, "jackson", Layer.FACADE, c, op,
+                        () -> switch (op) {
+                            case SERIALIZE -> JsonHelper.toJson(fixed);
+                            case DESERIALIZE -> JsonHelper.fromJson(
+                                    facadeJacksonJson, c.type);
+                            default -> JsonHelper.fromJson(JsonHelper.toJson(fixed), c.type);
+                        });
+                allocLine(sun, "fastjson2", Layer.RAW, c, op,
+                        () -> switch (op) {
+                            case SERIALIZE -> JSON.toJSONString(fixed);
+                            case DESERIALIZE -> JSON.parseObject(rawFastjson2Json, c.type);
+                            default -> JSON.parseObject(JSON.toJSONString(fixed), c.type);
+                        });
+                allocLine(sun, "fastjson2", Layer.ADAPTER, c, op,
+                        () -> switch (op) {
+                            case SERIALIZE -> fastjson2Adapter.toJson(fixed);
+                            case DESERIALIZE -> fastjson2Adapter.fromJson(
+                                    wrappedFastjson2Json, c.type);
+                            default -> fastjson2Adapter.fromJson(
+                                    fastjson2Adapter.toJson(fixed), c.type);
+                        });
+                JsonHelper.setAdapter(fastjson2Adapter);
+                allocLine(sun, "fastjson2", Layer.FACADE, c, op,
+                        () -> switch (op) {
+                            case SERIALIZE -> JsonHelper.toJson(fixed);
+                            case DESERIALIZE -> JsonHelper.fromJson(
+                                    facadeFastjson2Json, c.type);
+                            default -> JsonHelper.fromJson(JsonHelper.toJson(fixed), c.type);
+                        });
+            }
+        }
+        JsonHelper.setAdapter(new JacksonJsonAdapter());
+    }
+
+    private static void allocLine(com.sun.management.ThreadMXBean sun, String lib, Layer layer,
+                                  Case c, Op op, Supplier<Object> task) {
+        for (int i = 0; i < 20000; i++) {
+            task.get();
+        }
+        int n = 20000;
+        long before = sun.getCurrentThreadAllocatedBytes();
+        for (int i = 0; i < n; i++) {
+            task.get();
+        }
+        long after = sun.getCurrentThreadAllocatedBytes();
+        System.out.printf(Locale.ROOT,
+                "WRAPALLOC lib=%s shape=%s op=%s layer=%s bytesPerOp=%.0f%n",
+                lib, c.name, op, layer, (after - before) / (double) n);
+    }
+
+    private static void wrapCheck() {
+        List<Case> cases = cases();
+        ObjectMapper rawJackson = rawJacksonMapper();
+        JacksonJsonAdapter jacksonAdapter = new JacksonJsonAdapter();
+        Fastjson2JsonAdapter fastjson2Adapter = new Fastjson2JsonAdapter();
+        System.out.println("# raw vs wrapped output equality (shape[0])");
+        for (Case c : cases) {
+            Object fixed = c.pool[0];
+            String rawJ = rawJacksonToJson(rawJackson, fixed);
+            String wrapJ = jacksonAdapter.toJson(fixed);
+            JsonHelper.setAdapter(jacksonAdapter);
+            String facadeJ = JsonHelper.toJson(fixed);
+            String rawF = JSON.toJSONString(fixed);
+            String wrapF = fastjson2Adapter.toJson(fixed);
+            JsonHelper.setAdapter(fastjson2Adapter);
+            String facadeF = JsonHelper.toJson(fixed);
+            System.out.printf(Locale.ROOT,
+                    "WRAPCHECK shape=%s jackson[raw==adapter:%s adapter==facade:%s] "
+                            + "fastjson2[raw==adapter:%s adapter==facade:%s] "
+                            + "jacksonAdapter==fastjson2Adapter:%s%n",
+                    c.name, rawJ.equals(wrapJ), wrapJ.equals(facadeJ),
+                    rawF.equals(wrapF), wrapF.equals(facadeF), wrapJ.equals(wrapF));
+            if (!rawJ.equals(wrapJ)) {
+                System.out.println("  jackson   raw    =" + rawJ);
+                System.out.println("  jackson   wrapped=" + wrapJ);
+            }
+            if (!rawF.equals(wrapF)) {
+                System.out.println("  fastjson2 raw    =" + rawF);
+                System.out.println("  fastjson2 wrapped=" + wrapF);
             }
         }
         JsonHelper.setAdapter(new JacksonJsonAdapter());
@@ -930,6 +1256,84 @@ public final class JsonBench {
                         long dt = System.nanoTime() - t0;
                         if ((local & 7) == 0) hist[bucket(dt)]++;
                         localSink += id;
+                        local++;
+                    }
+                    if (System.nanoTime() >= end) break;
+                }
+            } catch (Throwable e) {
+                failure.compareAndSet(null, e);
+            }
+            ops = local;
+            sink = localSink;
+        }
+    }
+
+    private static Stats runValue(String name, Supplier<Object> task, int threads, int seconds)
+            throws InterruptedException {
+        long start = System.nanoTime();
+        long end = start + seconds * 1_000_000_000L;
+        ValueWorker[] workers = new ValueWorker[threads];
+        Thread[] ts = new Thread[threads];
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch go = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        for (int t = 0; t < threads; t++) {
+            ValueWorker w = new ValueWorker(task, end, t, ready, go, failure);
+            workers[t] = w;
+            ts[t] = new Thread(w, name + "-" + t);
+            ts[t].start();
+        }
+        ready.await();
+        go.countDown();
+        for (Thread t : ts) t.join();
+        long elapsed = System.nanoTime() - start;
+        if (failure.get() != null) throw new RuntimeException(failure.get());
+        long ops = 0;
+        long[] hist = new long[HIST];
+        long sink = 0;
+        for (ValueWorker w : workers) {
+            ops += w.ops;
+            sink += w.sink;
+            for (int i = 0; i < HIST; i++) hist[i] += w.hist[i];
+        }
+        return new Stats(ops, elapsed, hist, sink, null);
+    }
+
+    private static final class ValueWorker implements Runnable {
+        final Supplier<Object> task;
+        final long end;
+        final int id;
+        final CountDownLatch ready;
+        final CountDownLatch go;
+        final AtomicReference<Throwable> failure;
+        volatile long ops;
+        volatile long sink;
+        final long[] hist = new long[HIST];
+
+        ValueWorker(Supplier<Object> task, long end, int id, CountDownLatch ready,
+                    CountDownLatch go, AtomicReference<Throwable> failure) {
+            this.task = task;
+            this.end = end;
+            this.id = id;
+            this.ready = ready;
+            this.go = go;
+            this.failure = failure;
+        }
+
+        @Override
+        public void run() {
+            long local = 0;
+            long localSink = 0;
+            ready.countDown();
+            try {
+                go.await();
+                while (true) {
+                    for (int k = 0; k < 32; k++) {
+                        long t0 = System.nanoTime();
+                        Object result = task.get();
+                        long dt = System.nanoTime() - t0;
+                        if ((local & 7) == 0) hist[bucket(dt)]++;
+                        localSink += result == null ? 0 : result.hashCode();
                         local++;
                     }
                     if (System.nanoTime() >= end) break;
