@@ -132,8 +132,7 @@ public final class JacksonJsonAnnotationIntrospector extends NopAnnotationIntros
         // Fallback for annotations placed directly on an accessor Jackson passes in.
         JsonUsing using = annotated.getAnnotation(JsonUsing.class);
         if (using != null && using.serializer() != JsonFieldSerializer.None.class) {
-            JsonFieldSerializer<?> serializer = JsonMetadata.createSerializer(using.serializer());
-            return serializer == null ? null : new SerializerAdapter(serializer);
+            return new SerializerAdapter(JsonMetadata.createSerializer(using.serializer()));
         }
         JsonFormat format = annotated.getAnnotation(JsonFormat.class);
         if (meta == null && format != null && !format.pattern().isEmpty()
@@ -159,8 +158,7 @@ public final class JacksonJsonAnnotationIntrospector extends NopAnnotationIntros
         // Fallback for annotations placed directly on an accessor Jackson passes in.
         JsonUsing using = annotated.getAnnotation(JsonUsing.class);
         if (using != null && using.deserializer() != JsonFieldDeserializer.None.class) {
-            JsonFieldDeserializer<?> deserializer = JsonMetadata.createDeserializer(using.deserializer());
-            return deserializer == null ? null : new DeserializerAdapter(deserializer);
+            return new DeserializerAdapter(JsonMetadata.createDeserializer(using.deserializer()));
         }
         JsonFormat format = annotated.getAnnotation(JsonFormat.class);
         if (meta == null && format != null && !format.pattern().isEmpty()

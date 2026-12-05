@@ -97,9 +97,7 @@ public final class JsonMetadata {
                 for (RecordComponent component : components) {
                     FieldBuilder builder =
                             builders.computeIfAbsent(component.getName(), FieldBuilder::new);
-                    if (builder.genericType == null) {
-                        builder.genericType = component.getGenericType();
-                    }
+                    builder.genericType = component.getGenericType();
                     merge(builder, component);
                 }
             }
