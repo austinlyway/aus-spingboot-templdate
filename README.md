@@ -252,6 +252,13 @@ JsonHelper.setAdapter(new Fastjson2JsonAdapter());
 1. Implement `common/json/adapter/JsonAdapter.java`.
 2. Register the name in `JsonHelper.setAdapterByName(...)`.
 
+### Performance and memory
+
+Measured throughput, latency, allocation, GC and heap-retention numbers for both
+adapters — including sustained 100 000 TPS runs — are documented in
+[`docs/json-performance.md`](docs/json-performance.md). The benchmark harness that
+produced them lives in `common/src/test/java/.../json/bench/JsonBench.java`.
+
 ---
 
 ## External HTTP Calls (Retrofit)

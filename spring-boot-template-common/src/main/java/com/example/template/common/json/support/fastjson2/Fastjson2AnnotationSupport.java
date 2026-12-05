@@ -69,6 +69,20 @@ public final class Fastjson2AnnotationSupport {
 
     private static final Set<Class<?>> REGISTERED_WRITERS = ConcurrentHashMap.newKeySet();
     private static final Set<Class<?>> REGISTERED_READERS = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Classes whose annotation wrappers are registered and whose declared field
+     * types have been walked. Discovery for such a class is a set lookup, so the
+     * per-call walk no longer re-reads reflection metadata or re-walks types.
+     */
+    private static final Set<Class<?>> SETTLED_CLASSES = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Per-class plan of instance fields that must be inspected at runtime,
+     * built once instead of calling {@code getDeclaredFields()} on every call.
+     */
+    private static final Map<Class<?>, Field[]> VALUE_FIELDS = new ConcurrentHashMap<>();
+
     private static volatile boolean jacksonAnnotationsEnabled;
 
     private Fastjson2AnnotationSupport() {
@@ -101,6 +115,10 @@ public final class Fastjson2AnnotationSupport {
      * Registers annotation-aware readers for the declared type graph.
      */
     public static void prepareForDeserialization(Type type) {
+        if (type instanceof Class<?> clazz
+                && (isSimple(clazz) || isJdkClass(clazz) || SETTLED_CLASSES.contains(clazz))) {
+            return;
+        }
         walkType(type, new HashSet<>());
     }
 
@@ -152,24 +170,47 @@ public final class Fastjson2AnnotationSupport {
 
         // Walk actual field values too, so interface/abstract-typed fields whose
         // runtime implementation is annotated are discovered as well.
+        for (Field field : valueFields(clazz)) {
+            try {
+                walkValue(field.get(value), visited, depth + 1);
+            } catch (RuntimeException | IllegalAccessException ignored) {
+                // Best-effort discovery only; serialization itself will surface real errors.
+            }
+        }
+    }
+
+    /**
+     * Instance fields of {@code clazz} (including inherited ones), cached per class
+     * so the per-call walk does not re-read reflection metadata. Fields that cannot
+     * be opened (for example private fields of JDK classes) are kept: reading them
+     * fails with {@link IllegalAccessException}, which the walk ignores.
+     */
+    private static Field[] valueFields(Class<?> clazz) {
+        Field[] cached = VALUE_FIELDS.get(clazz);
+        if (cached != null) {
+            return cached;
+        }
+        List<Field> fields = new ArrayList<>();
         for (Class<?> current = clazz; current != null && current != Object.class;
              current = current.getSuperclass()) {
             for (Field field : current.getDeclaredFields()) {
                 if (field.isSynthetic() || Modifier.isStatic(field.getModifiers())) {
                     continue;
                 }
-                try {
-                    field.setAccessible(true);
-                    walkValue(field.get(value), visited, depth + 1);
-                } catch (RuntimeException | IllegalAccessException ignored) {
-                    // Best-effort discovery only; serialization itself will surface real errors.
-                }
+                field.trySetAccessible();
+                fields.add(field);
             }
         }
+        Field[] plan = fields.toArray(new Field[0]);
+        VALUE_FIELDS.putIfAbsent(clazz, plan);
+        return plan;
     }
 
     private static void registerClass(Class<?> clazz, Set<Class<?>> visiting) {
         if (clazz == null || clazz.isPrimitive() || isSimple(clazz) || isJdkClass(clazz)) {
+            return;
+        }
+        if (SETTLED_CLASSES.contains(clazz)) {
             return;
         }
         if (!visiting.add(clazz)) {
@@ -182,6 +223,7 @@ public final class Fastjson2AnnotationSupport {
         for (JsonFieldMeta field : meta.getFields()) {
             walkType(field.getGenericType(), visiting);
         }
+        SETTLED_CLASSES.add(clazz);
     }
 
     private static void walkType(Type type, Set<Class<?>> visiting) {

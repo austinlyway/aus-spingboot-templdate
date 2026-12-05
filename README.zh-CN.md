@@ -241,6 +241,12 @@ JsonHelper.setAdapter(new Fastjson2JsonAdapter());
 1. 实现 `common/json/adapter/JsonAdapter.java`。
 2. 在 `JsonHelper.setAdapterByName(...)` 中注册名称。
 
+### 性能与内存
+
+两个实现的吞吐、延迟、分配、GC 与堆驻留实测数据(含 100 000 TPS 持续压测)见
+[`docs/json-performance.md`](docs/json-performance.md);产出这些数据的压测工具位于
+`common/src/test/java/.../json/bench/JsonBench.java`。
+
 ---
 
 ## 外部 HTTP 调用 (Retrofit)
