@@ -83,6 +83,13 @@ public final class Fastjson2AnnotationSupport {
      */
     private static final Map<Class<?>, Field[]> VALUE_FIELDS = new ConcurrentHashMap<>();
 
+    /**
+     * Classes whose runtime graph cannot reveal anything new: the class is settled
+     * and every declared field type in its closure is either settled or a value
+     * type. Walking such a value is a no-op, so it is skipped entirely.
+     */
+    private static final Map<Class<?>, Boolean> STATIC_GRAPHS = new ConcurrentHashMap<>();
+
     private static volatile boolean jacksonAnnotationsEnabled;
 
     private Fastjson2AnnotationSupport() {
@@ -108,6 +115,12 @@ public final class Fastjson2AnnotationSupport {
      * Registers annotation-aware writers for the runtime object graph.
      */
     public static void prepareForSerialization(Object value) {
+        if (value == null) {
+            return;
+        }
+        if (isStaticGraph(value.getClass())) {
+            return;
+        }
         walkValue(value, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
     }
 
@@ -131,6 +144,9 @@ public final class Fastjson2AnnotationSupport {
             return;
         }
         Class<?> clazz = value.getClass();
+        if (isStaticGraph(clazz)) {
+            return;
+        }
         if (clazz.isArray()) {
             walkType(clazz.getComponentType(), new HashSet<>());
             int length = Array.getLength(value);
@@ -157,9 +173,6 @@ public final class Fastjson2AnnotationSupport {
         }
         if (value instanceof AtomicReference<?> reference) {
             walkValue(reference.get(), visited, depth + 1);
-            return;
-        }
-        if (isSimple(clazz) || isJdkClass(clazz)) {
             return;
         }
         if (!visited.add(value)) {
@@ -204,6 +217,105 @@ public final class Fastjson2AnnotationSupport {
         Field[] plan = fields.toArray(new Field[0]);
         VALUE_FIELDS.putIfAbsent(clazz, plan);
         return plan;
+    }
+
+    // ------------------------------------------------------------
+    // Static graph analysis
+    // ------------------------------------------------------------
+
+    /**
+     * Whether walking a value of {@code clazz} can be skipped entirely.
+     *
+     * <p>True when the class is settled and every declared field type in its
+     * closure is either a value type or a class that is itself settled and static.
+     * Runtime discovery is still required — and still performed — when a field is
+     * declared as an interface, an abstract class, a raw container, a type
+     * variable, a wildcard or {@code Object}, because the runtime implementation
+     * behind it may carry project annotations.
+     */
+    private static boolean isStaticGraph(Class<?> clazz) {
+        Boolean cached = STATIC_GRAPHS.get(clazz);
+        if (cached != null) {
+            return cached;
+        }
+        if (!clazz.isPrimitive() && !isSimple(clazz) && !isJdkClass(clazz)
+                && !SETTLED_CLASSES.contains(clazz)) {
+            // Not cached: the walk below settles the class, after which it can be
+            // analysed and cached as static.
+            return false;
+        }
+        boolean verdict = analyseClass(clazz, new HashSet<>());
+        STATIC_GRAPHS.put(clazz, verdict);
+        return verdict;
+    }
+
+    private static boolean analyseClass(Class<?> clazz, Set<Class<?>> visiting) {
+        if (clazz.isPrimitive() || isSimple(clazz)) {
+            return true;
+        }
+        if (isJdkClass(clazz)) {
+            return !isOpaqueContainer(clazz);
+        }
+        if (!SETTLED_CLASSES.contains(clazz)) {
+            return false;
+        }
+        if (!visiting.add(clazz)) {
+            return true;
+        }
+        for (JsonFieldMeta field : JsonMetadata.get(clazz).getFields()) {
+            if (!isStaticType(field.getGenericType(), visiting)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isStaticType(Type type, Set<Class<?>> visiting) {
+        if (type instanceof Class<?> clazz) {
+            if (clazz.isArray()) {
+                return isStaticType(clazz.getComponentType(), visiting);
+            }
+            // Primitive classes report the abstract modifier, so they must be
+            // handled before the abstract check.
+            if (clazz.isPrimitive()) {
+                return true;
+            }
+            if (clazz == Object.class || clazz.isInterface()
+                    || Modifier.isAbstract(clazz.getModifiers())) {
+                return false;
+            }
+            return analyseClass(clazz, visiting);
+        }
+        if (type instanceof ParameterizedType parameterized) {
+            for (Type argument : parameterized.getActualTypeArguments()) {
+                if (!isStaticType(argument, visiting)) {
+                    return false;
+                }
+            }
+            Type rawType = parameterized.getRawType();
+            if (rawType instanceof Class<?> rawClass && !isSimple(rawClass)
+                    && !isJdkClass(rawClass)) {
+                return analyseClass(rawClass, visiting);
+            }
+            return true;
+        }
+        if (type instanceof GenericArrayType array) {
+            return isStaticType(array.getGenericComponentType(), visiting);
+        }
+        // TypeVariable, WildcardType and anything unknown: the runtime type may differ.
+        return false;
+    }
+
+    /**
+     * JDK types whose elements or values are only known at runtime, so the walk
+     * must inspect them.
+     */
+    private static boolean isOpaqueContainer(Class<?> clazz) {
+        return clazz.isArray()
+                || Collection.class.isAssignableFrom(clazz)
+                || Map.class.isAssignableFrom(clazz)
+                || clazz == Optional.class
+                || clazz == AtomicReference.class;
     }
 
     private static void registerClass(Class<?> clazz, Set<Class<?>> visiting) {
@@ -345,57 +457,82 @@ public final class Fastjson2AnnotationSupport {
 
         private final ObjectWriterAdapter delegate;
         private final JsonClassMeta meta;
+        private final FieldWriter[] writers;
+        private final String[] keys;
+        private final JsonFieldMeta[] metas;
 
         private AnnotatedObjectWriter(ObjectWriterAdapter delegate, JsonClassMeta meta) {
             this.delegate = delegate;
             this.meta = meta;
+            List<FieldWriter> fieldWriters = delegate.getFieldWriters();
+            if (fieldWriters == null || fieldWriters.isEmpty()) {
+                this.writers = new FieldWriter[0];
+                this.keys = new String[0];
+                this.metas = new JsonFieldMeta[0];
+                return;
+            }
+            // Resolve the project metadata and the output name once per field instead
+            // of on every write.
+            this.writers = fieldWriters.toArray(new FieldWriter[0]);
+            this.keys = new String[writers.length];
+            this.metas = new JsonFieldMeta[writers.length];
+            for (int i = 0; i < writers.length; i++) {
+                FieldWriter fieldWriter = writers[i];
+                JsonFieldMeta fieldMeta = meta.findByMember(
+                        fieldWriter.field, fieldWriter.method, fieldWriter.fieldName);
+                metas[i] = fieldMeta;
+                // Keep the name fastjson2 computed (which already includes Jackson
+                // annotations) unless the project annotation overrides it.
+                keys[i] = fieldMeta != null && fieldMeta.hasNameOverride()
+                        ? fieldMeta.getJsonName()
+                        : fieldWriter.fieldName;
+            }
         }
 
         @Override
         public void write(JSONWriter writer, Object object, Object fieldName,
                           Type fieldType, long features) {
-            if (object == null) {
-                writer.writeNull();
-                return;
-            }
-
-            List<FieldWriter> fieldWriters = delegate.getFieldWriters();
-            if (fieldWriters == null || fieldWriters.isEmpty()) {
-                delegate.write(writer, object, fieldName, fieldType, features);
-                return;
-            }
-
-            Map<String, Object> values = new LinkedHashMap<>();
-            for (FieldWriter fieldWriter : fieldWriters) {
-                JsonFieldMeta fieldMeta = meta.findByMember(
-                        fieldWriter.field, fieldWriter.method, fieldWriter.fieldName);
-                if (fieldMeta != null && fieldMeta.isIgnored()) {
-                    continue;
-                }
-                // Keep the name fastjson2 computed (which already includes Jackson
-                // annotations) unless the project annotation overrides it.
-                String key = fieldMeta != null && fieldMeta.hasNameOverride()
-                        ? fieldMeta.getJsonName()
-                        : fieldWriter.fieldName;
-                Object value;
-                try {
-                    value = fieldWriter.getFieldValue(object);
-                } catch (RuntimeException e) {
-                    throw new JSONException("Cannot read JSON field '" + key + "'", e);
-                }
-                values.put(key, writeValue(fieldMeta, value));
-            }
-
-            for (Object value : values.values()) {
-                prepareForSerialization(value);
-            }
-            writer.writeAny(values);
+            writeFields(writer, object, fieldName, fieldType, features, true);
         }
 
         @Override
         public void writeJSONB(JSONWriter writer, Object object, Object fieldName,
                                Type fieldType, long features) {
-            write(writer, object, fieldName, fieldType, features);
+            // JSONB has no colon separator between a name and its value.
+            writeFields(writer, object, fieldName, fieldType, features, false);
+        }
+
+        private void writeFields(JSONWriter writer, Object object, Object fieldName,
+                                 Type fieldType, long features, boolean colon) {
+            if (object == null) {
+                writer.writeNull();
+                return;
+            }
+            if (writers.length == 0) {
+                delegate.write(writer, object, fieldName, fieldType, features);
+                return;
+            }
+
+            writer.startObject();
+            for (int i = 0; i < writers.length; i++) {
+                JsonFieldMeta fieldMeta = metas[i];
+                if (fieldMeta != null && fieldMeta.isIgnored()) {
+                    continue;
+                }
+                Object value;
+                try {
+                    value = writers[i].getFieldValue(object);
+                } catch (RuntimeException e) {
+                    throw new JSONException("Cannot read JSON field '" + keys[i] + "'", e);
+                }
+                prepareForSerialization(value);
+                writer.writeName(keys[i]);
+                if (colon) {
+                    writer.writeColon();
+                }
+                writer.writeAny(writeValue(fieldMeta, value));
+            }
+            writer.endObject();
         }
 
         @SuppressWarnings("unchecked")
@@ -424,16 +561,49 @@ public final class Fastjson2AnnotationSupport {
 
         private final ObjectReaderAdapter delegate;
         private final JsonClassMeta meta;
+        private final FieldReader[] readers;
+        private final JsonFieldMeta[] metas;
+        private final String[] inputKeys;
+        private final Set<String> handledKeys;
+        private volatile boolean mapBinding = true;
 
         private AnnotatedObjectReader(ObjectReaderAdapter delegate, JsonClassMeta meta) {
             this.delegate = delegate;
             this.meta = meta;
+            FieldReader[] fieldReaders = delegate.getFieldReaders();
+            if (fieldReaders == null || fieldReaders.length == 0) {
+                this.readers = new FieldReader[0];
+                this.metas = new JsonFieldMeta[0];
+                this.inputKeys = new String[0];
+                this.handledKeys = Set.of();
+                return;
+            }
+            this.readers = fieldReaders;
+            this.metas = new JsonFieldMeta[readers.length];
+            this.inputKeys = new String[readers.length];
+            // The set of input keys this reader consumes is fixed per class, so it is
+            // built once instead of on every read.
+            Set<String> handled = new HashSet<>();
+            for (int i = 0; i < readers.length; i++) {
+                FieldReader fieldReader = readers[i];
+                JsonFieldMeta fieldMeta = meta.findByMember(
+                        fieldReader.field, fieldReader.method, fieldReader.fieldName);
+                metas[i] = fieldMeta;
+                inputKeys[i] = fieldMeta != null && fieldMeta.hasNameOverride()
+                        ? fieldMeta.getJsonName()
+                        : fieldReader.fieldName;
+                if (fieldMeta != null) {
+                    handled.add(fieldMeta.getJsonName());
+                    handled.add(fieldMeta.getJavaName());
+                }
+                handled.add(fieldReader.fieldName);
+            }
+            this.handledKeys = handled;
         }
 
         @Override
         public Object readObject(JSONReader reader, Type fieldType, Object fieldName, long features) {
-            FieldReader[] fieldReaders = delegate.getFieldReaders();
-            if (fieldReaders == null || fieldReaders.length == 0) {
+            if (readers.length == 0) {
                 return delegate.readObject(reader, fieldType, fieldName, features);
             }
 
@@ -443,25 +613,15 @@ public final class Fastjson2AnnotationSupport {
             }
 
             Map<String, Object> normalized = new LinkedHashMap<>();
-            Set<String> handledKeys = new HashSet<>();
 
-            for (FieldReader fieldReader : fieldReaders) {
-                JsonFieldMeta fieldMeta = meta.findByMember(
-                        fieldReader.field, fieldReader.method, fieldReader.fieldName);
-                if (fieldMeta != null) {
-                    handledKeys.add(fieldMeta.getJsonName());
-                    handledKeys.add(fieldMeta.getJavaName());
-                }
-                handledKeys.add(fieldReader.fieldName);
-
+            for (int i = 0; i < readers.length; i++) {
+                FieldReader fieldReader = readers[i];
+                JsonFieldMeta fieldMeta = metas[i];
                 if (fieldMeta != null && fieldMeta.isIgnored()) {
                     continue;
                 }
 
-                String inputKey = fieldMeta != null && fieldMeta.hasNameOverride()
-                        ? fieldMeta.getJsonName()
-                        : fieldReader.fieldName;
-                Object raw = findValue(json, inputKey, fieldMeta, fieldReader.fieldName);
+                Object raw = findValue(json, inputKeys[i], fieldMeta, fieldReader.fieldName);
                 if (raw == NOT_FOUND) {
                     continue;
                 }
@@ -476,6 +636,16 @@ public final class Fastjson2AnnotationSupport {
                 }
             }
 
+            // Bind the normalized values directly; going through JSON text would
+            // re-encode and re-parse every field on every call. Some delegates cannot
+            // be built from a map, in which case the text path is used instead.
+            if (mapBinding) {
+                try {
+                    return delegate.createInstance(normalized, features);
+                } catch (UnsupportedOperationException e) {
+                    mapBinding = false;
+                }
+            }
             String jsonText = JSON.toJSONString(normalized);
             return delegate.readObject(JSONReader.of(jsonText), fieldType, fieldName, features);
         }
