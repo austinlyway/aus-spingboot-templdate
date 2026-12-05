@@ -1,0 +1,480 @@
+package com.example.template.common.json.support.fastjson2;
+
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONException;
+import com.alibaba.fastjson2.JSONFactory;
+import com.alibaba.fastjson2.JSONObject;
+import com.alibaba.fastjson2.JSONReader;
+import com.alibaba.fastjson2.JSONWriter;
+import com.alibaba.fastjson2.reader.FieldReader;
+import com.alibaba.fastjson2.reader.ObjectReader;
+import com.alibaba.fastjson2.reader.ObjectReaderAdapter;
+import com.alibaba.fastjson2.reader.ObjectReaderProvider;
+import com.alibaba.fastjson2.writer.FieldWriter;
+import com.alibaba.fastjson2.writer.ObjectWriter;
+import com.alibaba.fastjson2.writer.ObjectWriterAdapter;
+import com.alibaba.fastjson2.writer.ObjectWriterProvider;
+import com.example.template.common.json.annotation.JsonFieldDeserializer;
+import com.example.template.common.json.annotation.JsonFieldSerializer;
+import com.example.template.common.json.adapter.JsonException;
+import com.example.template.common.json.support.JsonClassMeta;
+import com.example.template.common.json.support.JsonFieldMeta;
+import com.example.template.common.json.support.JsonMetadata;
+import com.example.template.common.json.support.JsonValueFormat;
+
+import java.lang.reflect.Array;
+import java.lang.reflect.Field;
+import java.lang.reflect.GenericArrayType;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
+import java.lang.reflect.WildcardType;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.net.URI;
+import java.net.URL;
+import java.time.temporal.TemporalAccessor;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Currency;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * fastjson2 bridge for the project JSON annotations.
+ *
+ * <p>fastjson2 has no public annotation-introspector extension point for custom
+ * annotations, so this class wraps the default writer/reader for annotated
+ * classes. The wrapper applies names, ignore flags, formats, and custom
+ * converters exactly once, then delegates the actual JSON I/O to fastjson2.
+ *
+ * <p>Internal to the JSON component — not part of the public API.
+ */
+public final class Fastjson2AnnotationSupport {
+
+    private static final int MAX_DEPTH = 16;
+
+    private static final Set<Class<?>> REGISTERED_WRITERS = ConcurrentHashMap.newKeySet();
+    private static final Set<Class<?>> REGISTERED_READERS = ConcurrentHashMap.newKeySet();
+    private static volatile boolean jacksonAnnotationsEnabled;
+
+    private Fastjson2AnnotationSupport() {
+    }
+
+    /**
+     * Enables Jackson annotation compatibility once, so classes that already use
+     * {@code @JsonProperty}/{@code @JsonIgnore} keep working after switching to
+     * fastjson2.
+     */
+    public static void initialize() {
+        if (!jacksonAnnotationsEnabled) {
+            synchronized (Fastjson2AnnotationSupport.class) {
+                if (!jacksonAnnotationsEnabled) {
+                    JSONFactory.setUseJacksonAnnotation(true);
+                    jacksonAnnotationsEnabled = true;
+                }
+            }
+        }
+    }
+
+    /**
+     * Registers annotation-aware writers for the runtime object graph.
+     */
+    public static void prepareForSerialization(Object value) {
+        walkValue(value, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+    }
+
+    /**
+     * Registers annotation-aware readers for the declared type graph.
+     */
+    public static void prepareForDeserialization(Type type) {
+        walkType(type, new HashSet<>());
+    }
+
+    // ------------------------------------------------------------
+    // Type graph discovery
+    // ------------------------------------------------------------
+
+    private static void walkValue(Object value, Set<Object> visited, int depth) {
+        if (value == null || depth > MAX_DEPTH) {
+            return;
+        }
+        Class<?> clazz = value.getClass();
+        if (clazz.isArray()) {
+            walkType(clazz.getComponentType(), new HashSet<>());
+            int length = Array.getLength(value);
+            for (int i = 0; i < length; i++) {
+                walkValue(Array.get(value, i), visited, depth + 1);
+            }
+            return;
+        }
+        if (value instanceof Collection<?> collection) {
+            for (Object element : collection) {
+                walkValue(element, visited, depth + 1);
+            }
+            return;
+        }
+        if (value instanceof Map<?, ?> map) {
+            for (Object element : map.values()) {
+                walkValue(element, visited, depth + 1);
+            }
+            return;
+        }
+        if (value instanceof Optional<?> optional) {
+            optional.ifPresent(element -> walkValue(element, visited, depth + 1));
+            return;
+        }
+        if (value instanceof AtomicReference<?> reference) {
+            walkValue(reference.get(), visited, depth + 1);
+            return;
+        }
+        if (isSimple(clazz) || isJdkClass(clazz)) {
+            return;
+        }
+        if (!visited.add(value)) {
+            return;
+        }
+
+        registerClass(clazz, new HashSet<>());
+
+        // Walk actual field values too, so interface/abstract-typed fields whose
+        // runtime implementation is annotated are discovered as well.
+        for (Class<?> current = clazz; current != null && current != Object.class;
+             current = current.getSuperclass()) {
+            for (Field field : current.getDeclaredFields()) {
+                if (field.isSynthetic() || Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    walkValue(field.get(value), visited, depth + 1);
+                } catch (RuntimeException | IllegalAccessException ignored) {
+                    // Best-effort discovery only; serialization itself will surface real errors.
+                }
+            }
+        }
+    }
+
+    private static void registerClass(Class<?> clazz, Set<Class<?>> visiting) {
+        if (clazz == null || clazz.isPrimitive() || isSimple(clazz) || isJdkClass(clazz)) {
+            return;
+        }
+        if (!visiting.add(clazz)) {
+            return;
+        }
+        JsonClassMeta meta = JsonMetadata.get(clazz);
+        if (meta.isAnnotated()) {
+            registerWrapper(clazz, meta);
+        }
+        for (JsonFieldMeta field : meta.getFields()) {
+            walkType(field.getGenericType(), visiting);
+        }
+    }
+
+    private static void walkType(Type type, Set<Class<?>> visiting) {
+        if (type instanceof Class<?> clazz) {
+            if (clazz.isArray()) {
+                walkType(clazz.getComponentType(), visiting);
+            } else {
+                registerClass(clazz, visiting);
+            }
+            return;
+        }
+        if (type instanceof ParameterizedType parameterized) {
+            for (Type argument : parameterized.getActualTypeArguments()) {
+                walkType(argument, visiting);
+            }
+            Type rawType = parameterized.getRawType();
+            if (rawType instanceof Class<?> rawClass
+                    && !Collection.class.isAssignableFrom(rawClass)
+                    && !Map.class.isAssignableFrom(rawClass)
+                    && rawClass != Optional.class) {
+                registerClass(rawClass, visiting);
+            }
+            return;
+        }
+        if (type instanceof WildcardType wildcard) {
+            for (Type bound : wildcard.getUpperBounds()) {
+                walkType(bound, visiting);
+            }
+            for (Type bound : wildcard.getLowerBounds()) {
+                walkType(bound, visiting);
+            }
+            return;
+        }
+        if (type instanceof TypeVariable<?> variable) {
+            for (Type bound : variable.getBounds()) {
+                walkType(bound, visiting);
+            }
+            return;
+        }
+        if (type instanceof GenericArrayType array) {
+            walkType(array.getGenericComponentType(), visiting);
+        }
+    }
+
+    private static boolean isSimple(Class<?> clazz) {
+        return clazz.isPrimitive()
+                || clazz.isEnum()
+                || clazz == String.class
+                || CharSequence.class.isAssignableFrom(clazz)
+                || Number.class.isAssignableFrom(clazz)
+                || clazz == Boolean.class
+                || clazz == Character.class
+                || clazz == BigDecimal.class
+                || clazz == BigInteger.class
+                || Date.class.isAssignableFrom(clazz)
+                || Calendar.class.isAssignableFrom(clazz)
+                || TemporalAccessor.class.isAssignableFrom(clazz)
+                || clazz == UUID.class
+                || clazz == Locale.class
+                || clazz == Currency.class
+                || clazz == Class.class
+                || clazz == URI.class
+                || clazz == URL.class;
+    }
+
+    private static boolean isJdkClass(Class<?> clazz) {
+        String name = clazz.getName();
+        return name.startsWith("java.")
+                || name.startsWith("javax.")
+                || name.startsWith("jakarta.")
+                || name.startsWith("sun.")
+                || name.startsWith("com.sun.")
+                || name.startsWith("com.alibaba.fastjson2.");
+    }
+
+    // ------------------------------------------------------------
+    // Wrapper registration
+    // ------------------------------------------------------------
+
+    @SuppressWarnings("rawtypes")
+    private static void registerWrapper(Class<?> clazz, JsonClassMeta meta) {
+        if (REGISTERED_WRITERS.add(clazz)) {
+            try {
+                ObjectWriterProvider provider = JSONFactory.getDefaultObjectWriterProvider();
+                ObjectWriter delegate = provider.getObjectWriter(clazz);
+                if (delegate instanceof ObjectWriterAdapter adapter) {
+                    provider.register(clazz, new AnnotatedObjectWriter(adapter, meta));
+                } else {
+                    REGISTERED_WRITERS.remove(clazz);
+                }
+            } catch (RuntimeException e) {
+                REGISTERED_WRITERS.remove(clazz);
+                throw e;
+            }
+        }
+
+        if (REGISTERED_READERS.add(clazz)) {
+            try {
+                ObjectReaderProvider provider = JSONFactory.getDefaultObjectReaderProvider();
+                ObjectReader delegate = provider.getObjectReader(clazz);
+                if (delegate instanceof ObjectReaderAdapter adapter) {
+                    provider.register(clazz, new AnnotatedObjectReader(adapter, meta));
+                } else {
+                    REGISTERED_READERS.remove(clazz);
+                }
+            } catch (RuntimeException e) {
+                REGISTERED_READERS.remove(clazz);
+                throw e;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------
+    // Writer
+    // ------------------------------------------------------------
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static final class AnnotatedObjectWriter implements ObjectWriter<Object> {
+
+        private final ObjectWriterAdapter delegate;
+        private final JsonClassMeta meta;
+
+        private AnnotatedObjectWriter(ObjectWriterAdapter delegate, JsonClassMeta meta) {
+            this.delegate = delegate;
+            this.meta = meta;
+        }
+
+        @Override
+        public void write(JSONWriter writer, Object object, Object fieldName,
+                          Type fieldType, long features) {
+            if (object == null) {
+                writer.writeNull();
+                return;
+            }
+
+            List<FieldWriter> fieldWriters = delegate.getFieldWriters();
+            if (fieldWriters == null || fieldWriters.isEmpty()) {
+                delegate.write(writer, object, fieldName, fieldType, features);
+                return;
+            }
+
+            Map<String, Object> values = new LinkedHashMap<>();
+            for (FieldWriter fieldWriter : fieldWriters) {
+                JsonFieldMeta fieldMeta = meta.findByMember(
+                        fieldWriter.field, fieldWriter.method, fieldWriter.fieldName);
+                if (fieldMeta != null && fieldMeta.isIgnored()) {
+                    continue;
+                }
+                // Keep the name fastjson2 computed (which already includes Jackson
+                // annotations) unless the project annotation overrides it.
+                String key = fieldMeta != null && fieldMeta.hasNameOverride()
+                        ? fieldMeta.getJsonName()
+                        : fieldWriter.fieldName;
+                Object value;
+                try {
+                    value = fieldWriter.getFieldValue(object);
+                } catch (RuntimeException e) {
+                    throw new JSONException("Cannot read JSON field '" + key + "'", e);
+                }
+                values.put(key, writeValue(fieldMeta, value));
+            }
+
+            for (Object value : values.values()) {
+                prepareForSerialization(value);
+            }
+            writer.writeAny(values);
+        }
+
+        @Override
+        public void writeJSONB(JSONWriter writer, Object object, Object fieldName,
+                               Type fieldType, long features) {
+            write(writer, object, fieldName, fieldType, features);
+        }
+
+        @SuppressWarnings("unchecked")
+        private Object writeValue(JsonFieldMeta meta, Object value) {
+            if (meta == null) {
+                return value;
+            }
+            if (meta.hasSerializer()) {
+                try {
+                    return ((JsonFieldSerializer<Object>) meta.getSerializer()).serialize(value);
+                } catch (RuntimeException e) {
+                    throw new JsonException("@JsonUsing serializer failed for field '"
+                            + meta.getJavaName() + "'", e);
+                }
+            }
+            return JsonValueFormat.format(value, meta);
+        }
+    }
+
+    // ------------------------------------------------------------
+    // Reader
+    // ------------------------------------------------------------
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static final class AnnotatedObjectReader implements ObjectReader<Object> {
+
+        private final ObjectReaderAdapter delegate;
+        private final JsonClassMeta meta;
+
+        private AnnotatedObjectReader(ObjectReaderAdapter delegate, JsonClassMeta meta) {
+            this.delegate = delegate;
+            this.meta = meta;
+        }
+
+        @Override
+        public Object readObject(JSONReader reader, Type fieldType, Object fieldName, long features) {
+            FieldReader[] fieldReaders = delegate.getFieldReaders();
+            if (fieldReaders == null || fieldReaders.length == 0) {
+                return delegate.readObject(reader, fieldType, fieldName, features);
+            }
+
+            JSONObject json = reader.read(JSONObject.class);
+            if (json == null) {
+                return null;
+            }
+
+            Map<String, Object> normalized = new LinkedHashMap<>();
+            Set<String> handledKeys = new HashSet<>();
+
+            for (FieldReader fieldReader : fieldReaders) {
+                JsonFieldMeta fieldMeta = meta.findByMember(
+                        fieldReader.field, fieldReader.method, fieldReader.fieldName);
+                if (fieldMeta != null) {
+                    handledKeys.add(fieldMeta.getJsonName());
+                    handledKeys.add(fieldMeta.getJavaName());
+                }
+                handledKeys.add(fieldReader.fieldName);
+
+                if (fieldMeta != null && fieldMeta.isIgnored()) {
+                    continue;
+                }
+
+                String inputKey = fieldMeta != null && fieldMeta.hasNameOverride()
+                        ? fieldMeta.getJsonName()
+                        : fieldReader.fieldName;
+                Object raw = findValue(json, inputKey, fieldMeta, fieldReader.fieldName);
+                if (raw == NOT_FOUND) {
+                    continue;
+                }
+                normalized.put(fieldReader.fieldName,
+                        readValue(fieldMeta, raw, fieldReader.fieldClass));
+            }
+
+            // Preserve unknown/extra properties for @JsonAnySetter-style handling.
+            for (Map.Entry<String, Object> entry : json.entrySet()) {
+                if (!handledKeys.contains(entry.getKey())) {
+                    normalized.put(entry.getKey(), entry.getValue());
+                }
+            }
+
+            String jsonText = JSON.toJSONString(normalized);
+            return delegate.readObject(JSONReader.of(jsonText), fieldType, fieldName, features);
+        }
+
+        @Override
+        public Object readJSONBObject(JSONReader reader, Type fieldType, Object fieldName,
+                                      long features) {
+            return readObject(reader, fieldType, fieldName, features);
+        }
+
+        @SuppressWarnings("unchecked")
+        private Object readValue(JsonFieldMeta meta, Object raw, Class<?> targetType) {
+            if (meta == null) {
+                return raw;
+            }
+            if (meta.hasDeserializer()) {
+                try {
+                    return ((JsonFieldDeserializer<Object>) meta.getDeserializer()).deserialize(raw);
+                } catch (RuntimeException e) {
+                    throw new JsonException("@JsonUsing deserializer failed for field '"
+                            + meta.getJavaName() + "'", e);
+                }
+            }
+            return JsonValueFormat.parse(raw, targetType, meta);
+        }
+
+        private Object findValue(JSONObject json, String inputKey,
+                                 JsonFieldMeta meta, String delegateKey) {
+            if (json.containsKey(inputKey)) {
+                return json.get(inputKey);
+            }
+            if (meta != null && !inputKey.equals(meta.getJavaName())
+                    && json.containsKey(meta.getJavaName())) {
+                return json.get(meta.getJavaName());
+            }
+            if (!inputKey.equals(delegateKey) && json.containsKey(delegateKey)) {
+                return json.get(delegateKey);
+            }
+            return NOT_FOUND;
+        }
+    }
+
+    private static final Object NOT_FOUND = new Object();
+}

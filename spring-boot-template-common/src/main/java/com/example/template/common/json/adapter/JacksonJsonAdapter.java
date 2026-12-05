@@ -1,9 +1,13 @@
 package com.example.template.common.json.adapter;
 
 import com.example.template.common.json.TypeReference;
+import com.example.template.common.json.support.jackson.JacksonJsonAnnotationIntrospector;
+import com.fasterxml.jackson.databind.AnnotationIntrospector;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.introspect.AnnotationIntrospectorPair;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
 import java.lang.reflect.Type;
 
@@ -27,6 +31,14 @@ public class JacksonJsonAdapter implements JsonAdapter {
         // Sensible defaults for an HTTP-facing service.
         this.objectMapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         this.objectMapper.configure(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS, false);
+        // Java 8 date/time support is required for @JsonFormat on LocalDateTime etc.
+        this.objectMapper.registerModule(new JavaTimeModule());
+        // Keep native Jackson annotations working while adding the project's
+        // library-agnostic annotations on top.
+        AnnotationIntrospector existing = this.objectMapper.getSerializationConfig()
+                .getAnnotationIntrospector();
+        this.objectMapper.setAnnotationIntrospector(
+                AnnotationIntrospectorPair.create(new JacksonJsonAnnotationIntrospector(), existing));
     }
 
     @Override

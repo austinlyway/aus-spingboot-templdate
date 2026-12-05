@@ -180,6 +180,47 @@ String pretty = JsonHelper.toPrettyJson(user);
 | 反序列化 `List<Map<String, MyClass>>` | `JsonHelper.toList(String, TypeReference)` |
 | 其它深层泛型 | `JsonHelper.fromJson(String, TypeReference)` |
 
+### 字段注解
+
+在 DTO 字段(或 getter / record 组件)上使用本项目提供的注解，业务代码无需
+`import` 任何 Jackson 或 Fastjson2 的类型。两套适配器行为完全一致。
+
+```java
+public class UserDto {
+    @JsonName("user_name")
+    private String username;
+
+    @JsonIgnore
+    private String password;
+
+    @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss", timezone = "Asia/Shanghai")
+    private LocalDateTime createdAt;
+
+    @JsonFormat(pattern = "#,##0.00")
+    private BigDecimal balance;
+
+    @JsonUsing(serializer = UpperCaseSerializer.class,
+               deserializer = LowerCaseDeserializer.class)
+    private String code;
+}
+```
+
+| 注解 | 作用 |
+| --- | --- |
+| `@JsonName("...")` | 自定义 JSON 字段名(序列化与反序列化共用) |
+| `@JsonIgnore` | 序列化和反序列化时都忽略该字段 |
+| `@JsonFormat(pattern = ..., timezone = ..., locale = ...)` | 日期时间格式或 `DecimalFormat` 数字格式 |
+| `@JsonUsing(serializer = ..., deserializer = ...)` | 字段级自定义转换器 |
+
+`@JsonUsing` 的实现类需实现 `JsonFieldSerializer<T>` /
+`JsonFieldDeserializer<T>`，并提供无参构造函数。`@JsonFormat` 支持
+`java.time.*`、`Date`、`Calendar` 以及 `Number` 子类。注解可以放在字段、
+getter 或 record 组件上；同一属性多处注解时，优先级为 字段 > getter >
+record 组件。
+
+适配器保留了 Jackson 的默认注解解析器，因此原生 Jackson 注解仍然可用。
+`LocalDateTime`、`LocalDate` 等 Java 8 日期时间类型在两种适配器下都可直接使用。
+
 ### 切换实现
 
 通过 `application.yml` 配置当前激活的适配器:

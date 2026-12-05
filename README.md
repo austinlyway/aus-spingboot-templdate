@@ -189,6 +189,49 @@ type is itself generic (nested maps, parameterized DTOs, etc.).
 | Deserialize `List<Map<String, MyClass>>` | `JsonHelper.toList(String, TypeReference)` |
 | Other deeply generic types | `JsonHelper.fromJson(String, TypeReference)` |
 
+### Field annotations
+
+Annotate DTO fields (or getters / record components) instead of importing
+library-specific annotations. Both adapters implement the same semantics.
+
+```java
+public class UserDto {
+    @JsonName("user_name")
+    private String username;
+
+    @JsonIgnore
+    private String password;
+
+    @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss", timezone = "Asia/Shanghai")
+    private LocalDateTime createdAt;
+
+    @JsonFormat(pattern = "#,##0.00")
+    private BigDecimal balance;
+
+    @JsonUsing(serializer = UpperCaseSerializer.class,
+               deserializer = LowerCaseDeserializer.class)
+    private String code;
+}
+```
+
+| Annotation | Purpose |
+| --- | --- |
+| `@JsonName("...")` | Override the JSON property name (both directions) |
+| `@JsonIgnore` | Exclude from both serialization and deserialization |
+| `@JsonFormat(pattern = ..., timezone = ..., locale = ...)` | Date/time pattern or `DecimalFormat` number pattern |
+| `@JsonUsing(serializer = ..., deserializer = ...)` | Per-field custom converter |
+
+`@JsonUsing` implementations implement `JsonFieldSerializer<T>` /
+`JsonFieldDeserializer<T>` and must have a no-argument constructor. `@JsonFormat`
+applies to `java.time.*`, `Date`, `Calendar`, and `Number` subclasses. Annotations
+may be placed on fields, getters, or record components; when several members of
+the same property are annotated, the field wins over the getter, which wins over
+the record component.
+
+Native Jackson annotations keep working because the adapters retain Jackson's
+default introspector. Java 8 date/time types (`LocalDateTime`, `LocalDate`, etc.)
+are supported out of the box by both adapters.
+
 ### Switching implementations
 
 The active adapter is selected by `json.implementation` in `application.yml`:
