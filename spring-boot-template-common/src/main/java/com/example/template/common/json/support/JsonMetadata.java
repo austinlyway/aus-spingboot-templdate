@@ -34,6 +34,18 @@ public final class JsonMetadata {
 
     private static final Map<Class<?>, JsonClassMeta> CACHE = new ConcurrentHashMap<>();
 
+    /**
+     * Converter instances for members {@link #CACHE} does not describe (a setter-only
+     * property, for example). Keyed by converter type so an adapter that resolves a
+     * converter outside the per-class metadata does not build a new one on every
+     * introspection. Implementations are stateless by contract, so one instance per
+     * type is enough.
+     */
+    private static final Map<Class<? extends JsonFieldSerializer<?>>, JsonFieldSerializer<?>>
+            SHARED_SERIALIZERS = new ConcurrentHashMap<>();
+    private static final Map<Class<? extends JsonFieldDeserializer<?>>, JsonFieldDeserializer<?>>
+            SHARED_DESERIALIZERS = new ConcurrentHashMap<>();
+
     private JsonMetadata() {
     }
 
@@ -43,6 +55,8 @@ public final class JsonMetadata {
 
     public static void clearCache() {
         CACHE.clear();
+        SHARED_SERIALIZERS.clear();
+        SHARED_DESERIALIZERS.clear();
     }
 
     private static JsonClassMeta build(Class<?> type) {
@@ -223,6 +237,21 @@ public final class JsonMetadata {
         }
     }
 
+    /**
+     * Returns the shared serializer instance for {@code type}, creating it on first use.
+     *
+     * <p>Unlike {@link #createSerializer(Class)} this caches by converter type, so
+     * adapters that resolve a converter outside {@link #get(Class)} reuse one instance
+     * instead of allocating a new one per introspection.
+     */
+    public static JsonFieldSerializer<?> sharedSerializer(
+            Class<? extends JsonFieldSerializer<?>> type) {
+        if (type == JsonFieldSerializer.None.class) {
+            return null;
+        }
+        return SHARED_SERIALIZERS.computeIfAbsent(type, JsonMetadata::createSerializer);
+    }
+
     public static JsonFieldDeserializer<?> createDeserializer(
             Class<? extends JsonFieldDeserializer<?>> type) {
         if (type == JsonFieldDeserializer.None.class) {
@@ -237,6 +266,18 @@ public final class JsonMetadata {
                     "@JsonUsing deserializer " + type.getName()
                             + " must have an accessible no-argument constructor", e);
         }
+    }
+
+    /**
+     * Returns the shared deserializer instance for {@code type}, creating it on first
+     * use. See {@link #sharedSerializer(Class)}.
+     */
+    public static JsonFieldDeserializer<?> sharedDeserializer(
+            Class<? extends JsonFieldDeserializer<?>> type) {
+        if (type == JsonFieldDeserializer.None.class) {
+            return null;
+        }
+        return SHARED_DESERIALIZERS.computeIfAbsent(type, JsonMetadata::createDeserializer);
     }
 
     private static final class FieldBuilder {

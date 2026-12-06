@@ -130,9 +130,11 @@ public final class JacksonJsonAnnotationIntrospector extends NopAnnotationIntros
         }
 
         // Fallback for annotations placed directly on an accessor Jackson passes in.
+        // The converter instance is shared per type, so repeated introspection (a new
+        // ObjectMapper, for example) does not allocate a new one each time.
         JsonUsing using = annotated.getAnnotation(JsonUsing.class);
         if (using != null && using.serializer() != JsonFieldSerializer.None.class) {
-            return new SerializerAdapter(JsonMetadata.createSerializer(using.serializer()));
+            return new SerializerAdapter(JsonMetadata.sharedSerializer(using.serializer()));
         }
         JsonFormat format = annotated.getAnnotation(JsonFormat.class);
         if (meta == null && format != null && !format.pattern().isEmpty()
@@ -158,7 +160,7 @@ public final class JacksonJsonAnnotationIntrospector extends NopAnnotationIntros
         // Fallback for annotations placed directly on an accessor Jackson passes in.
         JsonUsing using = annotated.getAnnotation(JsonUsing.class);
         if (using != null && using.deserializer() != JsonFieldDeserializer.None.class) {
-            return new DeserializerAdapter(JsonMetadata.createDeserializer(using.deserializer()));
+            return new DeserializerAdapter(JsonMetadata.sharedDeserializer(using.deserializer()));
         }
         JsonFormat format = annotated.getAnnotation(JsonFormat.class);
         if (meta == null && format != null && !format.pattern().isEmpty()
